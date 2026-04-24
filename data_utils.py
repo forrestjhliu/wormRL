@@ -365,51 +365,65 @@ def build_offline_replay(
 
 
 def load_h5_data_loader(f) -> Tuple[np.ndarray, np.ndarray]:
-    """从 data_loader_saved.h5 格式读取数据。"""
-    # 读取 ratio 表
-    table = f['data_loader/dataframes/ratio/ori_dataframe/table'][:]
+    """Read ratio and light signal from data_loader_saved.h5 format."""
+    table = f["data_loader/dataframes/ratio/ori_dataframe/table"][:]
 
-    # 获取时间和神经元ID
-    time_col = table['time']
-    id_col = table['id']
-    signal_col = table['all_raw_signals']
+    time_col = table["time"]
+    id_col = table["id"]
+    signal_col = table["all_raw_signals"]
 
-    # 获取时间范围和神经元数
     unique_times = np.unique(time_col)
-    T = len(unique_times)  # 帧数
-    n_neurons = 95  # 固定95个神经元
-
-    # 构建时间到索引的映射
+    T = len(unique_times)
     time_to_idx = {t: i for i, t in enumerate(unique_times)}
 
-    # 向量化构建 (T, F) 矩阵
-    ratio = np.full((T, n_neurons), np.nan, dtype=np.float32)
-    valid_mask = ~np.isnan(signal_col)
-    times = time_col[valid_mask]
-    ids = id_col[valid_mask].astype(int)
-    signals = signal_col[valid_mask]
+    # Keep only finite signal rows first, then validate ids.
+    signal_valid_mask = np.isfinite(signal_col)
+    times = np.asarray(time_col[signal_valid_mask])
+    ids_raw = np.asarray(id_col[signal_valid_mask], dtype=np.float64)
+    signals = np.asarray(signal_col[signal_valid_mask], dtype=np.float32)
 
+    id_finite_mask = np.isfinite(ids_raw)
+    id_int_mask = np.isclose(ids_raw, np.round(ids_raw))
+    id_nonneg_mask = ids_raw >= 0
+    valid_row_mask = id_finite_mask & id_int_mask & id_nonneg_mask
+
+    times = times[valid_row_mask]
+    ids = np.round(ids_raw[valid_row_mask]).astype(np.int64)
+    signals = signals[valid_row_mask]
+
+    unique_ids = np.unique(ids)
+    n_neurons = int(unique_ids.shape[0])
+    if n_neurons <= 0:
+        raise ValueError("No valid neuron ids found in data_loader ratio table.")
+
+    # Map arbitrary neuron ids to contiguous feature columns [0..n_neurons-1].
+    id_to_col = {int(neuron_id): col for col, neuron_id in enumerate(unique_ids.tolist())}
+
+    ratio = np.full((T, n_neurons), np.nan, dtype=np.float32)
+    skipped_time_rows = 0
     for i in range(len(signals)):
         time_key = times[i]
         if time_key not in time_to_idx:
-            continue
-        neuron_idx = int(ids[i])
-        if neuron_idx < 0 or neuron_idx >= n_neurons:
+            skipped_time_rows += 1
             continue
         t_idx = int(time_to_idx[time_key])
-        ratio[t_idx, neuron_idx] = signals[i]
+        neuron_col = id_to_col[int(ids[i])]
+        ratio[t_idx, neuron_col] = signals[i]
 
-    # 读取打光信号
-    light_intervals = f['data_loader/highlight_data/light_on_interval_in_volume'][:]
+    light_intervals = f["data_loader/highlight_data/light_on_interval_in_volume"][:]
     e = np.zeros(T, dtype=np.float32)
     for s, e_end in light_intervals:
         mask = (unique_times >= s) & (unique_times <= e_end)
         e[mask] = 1.0
 
     ratio_nan = int(np.isnan(ratio).sum())
+    dropped_rows = int(signal_valid_mask.sum()) - int(len(signals))
+    id_min = int(unique_ids.min())
+    id_max = int(unique_ids.max())
     print(
         f"[load_h5_data_loader] ratio shape: {ratio.shape}, e sum: {int(e.sum())}, "
-        f"ratio_nan: {ratio_nan} ({ratio_nan / ratio.size:.2%})"
+        f"ratio_nan: {ratio_nan} ({ratio_nan / ratio.size:.2%}), "
+        f"neuron_ids: n={n_neurons}, min={id_min}, max={id_max}, "
+        f"dropped_rows={dropped_rows}, skipped_time_rows={skipped_time_rows}"
     )
     return ratio, e
-
