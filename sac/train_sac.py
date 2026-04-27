@@ -1,0 +1,353 @@
+import argparse
+import json
+import os
+from dataclasses import asdict
+
+import numpy as np
+import torch
+from tqdm import trange
+
+try:
+    from .config import add_train_args, set_seed, train_config_from_args
+    from .data_utils import build_offline_replay, build_states, load_h5, select_target
+    from .sac_agent import DiscreteSACAgent, eval_ensemble_prob
+except ImportError:
+    from config import add_train_args, set_seed, train_config_from_args
+    from data_utils import build_offline_replay, build_states, load_h5, select_target
+    from sac_agent import DiscreteSACAgent, eval_ensemble_prob
+
+
+def print_cuda_debug_info() -> None:
+    torch_cuda = str(torch.version.cuda) if torch.version.cuda is not None else "None"
+    cuda_ok = bool(torch.cuda.is_available())
+    device_count = int(torch.cuda.device_count()) if cuda_ok else 0
+    print(
+        "[device-debug] "
+        f"torch={torch.__version__}, torch_cuda={torch_cuda}, "
+        f"cuda_available={cuda_ok}, device_count={device_count}"
+    )
+    if cuda_ok:
+        for i in range(device_count):
+            try:
+                print(f"[device-debug] cuda:{i} -> {torch.cuda.get_device_name(i)}")
+            except Exception as ex:
+                print(f"[device-debug] cuda:{i} name query failed: {ex}")
+
+
+def resolve_device(device_arg: str) -> str:
+    """Resolve training device with safe fallback."""
+    d = device_arg.lower()
+    if d == "cpu":
+        return "cpu"
+    if d == "auto":
+        return "cuda:0" if torch.cuda.is_available() else "cpu"
+    if d.startswith("cuda"):
+        if torch.cuda.is_available():
+            return device_arg
+        print(f"[device] CUDA not available, fallback to CPU (requested={device_arg})")
+        return "cpu"
+    print(f"[device] Unknown device '{device_arg}', fallback to CPU")
+    return "cpu"
+
+
+def compute_convergence_metrics(
+    eval_history,
+    window: int,
+    target_entropy: float,
+    rel_improve_tol: float,
+    critic_cv_tol: float,
+    entropy_tol: float,
+):
+    window = max(int(window), 1)
+    entropy_scale = max(abs(float(target_entropy)), 1e-6)
+
+    critic_vals = np.asarray([x["critic_loss"] for x in eval_history], dtype=np.float32)
+    entropy_gap_vals = np.asarray([x["entropy_gap"] for x in eval_history], dtype=np.float32)
+
+    critic_rel_improve = float("nan")
+    critic_cv = float("nan")
+    entropy_gap_ma = float("nan")
+    converged_now = False
+
+    if len(eval_history) >= window:
+        recent_critic = critic_vals[-window:]
+        recent_entropy_gap = entropy_gap_vals[-window:]
+        critic_mean = float(recent_critic.mean())
+        critic_cv = float(recent_critic.std() / (abs(critic_mean) + 1e-8))
+        entropy_gap_ma = float(recent_entropy_gap.mean())
+
+        if len(eval_history) >= 2 * window:
+            prev_critic_mean = float(critic_vals[-2 * window : -window].mean())
+            critic_rel_improve = max(prev_critic_mean - critic_mean, 0.0) / (abs(prev_critic_mean) + 1e-8)
+            converged_now = (
+                critic_rel_improve < rel_improve_tol and critic_cv < critic_cv_tol and entropy_gap_ma < entropy_tol
+            )
+
+    convergence_score = float("nan")
+    if not np.isnan(critic_rel_improve) and not np.isnan(critic_cv) and not np.isnan(entropy_gap_ma):
+        convergence_score = critic_rel_improve + critic_cv + (entropy_gap_ma / entropy_scale)
+
+    return {
+        "critic_rel_improve": float(critic_rel_improve),
+        "critic_cv": float(critic_cv),
+        "entropy_gap_ma": float(entropy_gap_ma),
+        "convergence_score": float(convergence_score),
+        "converged_now": bool(converged_now),
+    }
+
+
+def save_agent_convergence_plot(
+    out_dir: str,
+    agent_idx: int,
+    eval_history,
+    target_entropy: float,
+    score_threshold: float,
+    stop_step: int,
+    early_stopped: bool,
+):
+    if len(eval_history) == 0:
+        return None
+
+    try:
+        import matplotlib.pyplot as plt
+    except Exception as ex:
+        print(f"[plot] Skip agent {agent_idx}: matplotlib unavailable ({ex})")
+        return None
+
+    steps = np.asarray([x["step"] for x in eval_history], dtype=np.int32)
+    q1 = np.asarray([x["q1_loss"] for x in eval_history], dtype=np.float32)
+    q2 = np.asarray([x["q2_loss"] for x in eval_history], dtype=np.float32)
+    actor_abs = np.asarray([abs(x["actor_loss"]) for x in eval_history], dtype=np.float32)
+    entropy = np.asarray([x["entropy"] for x in eval_history], dtype=np.float32)
+    score = np.asarray([x["convergence_score"] for x in eval_history], dtype=np.float32)
+    converged = np.asarray([1.0 if x["converged_now"] else 0.0 for x in eval_history], dtype=np.float32)
+
+    fig, axes = plt.subplots(3, 1, figsize=(10, 11), sharex=True)
+    ax0, ax1, ax2 = axes
+
+    ax0.plot(steps, q1, label="q1_loss", color="#1f77b4", linewidth=1.8)
+    ax0.plot(steps, q2, label="q2_loss", color="#ff7f0e", linewidth=1.8)
+    ax0.plot(steps, actor_abs, label="|actor_loss|", color="#2ca02c", linewidth=1.8)
+    ax0.set_ylabel("Loss")
+    ax0.grid(alpha=0.3, linestyle="--")
+    ax0.legend(loc="best")
+
+    ax1.plot(steps, entropy, label="entropy", color="#9467bd", linewidth=1.8)
+    ax1.axhline(float(target_entropy), color="#8c564b", linestyle="--", linewidth=1.5, label="target_entropy")
+    ax1.set_ylabel("Entropy")
+    ax1.grid(alpha=0.3, linestyle="--")
+    ax1.legend(loc="best")
+
+    ax2.plot(steps, score, label="convergence_score", color="#d62728", linewidth=2.0)
+    ax2.axhline(float(score_threshold), color="#17becf", linestyle="--", linewidth=1.5, label="score_threshold")
+    ax2.scatter(steps, np.where(converged > 0.5, score, np.nan), color="#111111", s=24, label="converged_eval")
+    ax2.set_xlabel("Training Step")
+    ax2.set_ylabel("Score (lower is better)")
+    ax2.grid(alpha=0.3, linestyle="--")
+    ax2.legend(loc="best")
+
+    for ax in axes:
+        ax.axvline(stop_step, color="#444444", linestyle=":", linewidth=1.2)
+
+    mode = "early_stop" if early_stopped else "full_run"
+    fig.suptitle(f"Agent {agent_idx:02d} Convergence ({mode}, stop_step={stop_step})", fontsize=13)
+    fig.tight_layout(rect=(0, 0, 1, 0.98))
+
+    plot_dir = os.path.join(out_dir, "convergence_plots")
+    os.makedirs(plot_dir, exist_ok=True)
+    plot_path = os.path.join(plot_dir, f"agent_{agent_idx:02d}_convergence.png")
+    fig.savefig(plot_path, dpi=160)
+    plt.close(fig)
+    return plot_path
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    add_train_args(ap)
+    args = ap.parse_args()
+    cfg = train_config_from_args(args)
+    print_cuda_debug_info()
+    cfg.device = resolve_device(cfg.device)
+
+    if cfg.device.startswith("cuda") and torch.cuda.is_available():
+        gpu_name = torch.cuda.get_device_name(torch.device(cfg.device))
+        print(f"[device] Use GPU: {cfg.device} ({gpu_name})")
+    else:
+        print("[device] Use CPU")
+
+    os.makedirs(cfg.out_dir, exist_ok=True)
+    with open(os.path.join(cfg.out_dir, "config.json"), "w", encoding="utf-8") as f:
+        json.dump(asdict(cfg), f, ensure_ascii=False, indent=2)
+
+    set_seed(cfg.seed)
+    ratio, e = load_h5(cfg.h5_path)
+    states, pca = build_states(ratio, pca_dim=cfg.pca_dim, stack_frames=cfg.stack_frames)
+    target = select_target(states, cfg.target_mode, cfg.target_index, cfg.target_file)
+
+    np.save(os.path.join(cfg.out_dir, "target_state.npy"), target.astype(np.float32))
+    np.save(os.path.join(cfg.out_dir, "pca_components.npy"), pca.components_.astype(np.float32))
+    np.save(os.path.join(cfg.out_dir, "pca_mean.npy"), pca.mean_.astype(np.float32))
+
+    replay, stats = build_offline_replay(
+        states,
+        e,
+        target=target,
+        reward_on_action_only=cfg.reward_on_action_only,
+        reward_clip=cfg.reward_clip,
+        replay_size=cfg.replay_size,
+    )
+    with open(os.path.join(cfg.out_dir, "dataset_stats.json"), "w", encoding="utf-8") as f:
+        json.dump(stats, f, ensure_ascii=False, indent=2)
+
+    state_dim = states.shape[1]
+    agents = []
+    for _ in range(cfg.ensemble_n):
+        agents.append(
+            DiscreteSACAgent(
+                state_dim=state_dim,
+                act_dim=2,
+                hidden=cfg.hidden,
+                lr_actor=cfg.lr_actor,
+                lr_critic=cfg.lr_critic,
+                lr_alpha=cfg.lr_alpha,
+                gamma=cfg.gamma,
+                tau=cfg.tau,
+                target_entropy=cfg.target_entropy,
+                device=cfg.device,
+            )
+        )
+
+    if len(replay) <= 0:
+        raise ValueError("No transitions in replay; check input data and stack_frames.")
+    if len(replay) < cfg.warmup_samples:
+        cfg.warmup_samples = int(len(replay))
+
+    log_path = os.path.join(cfg.out_dir, "train_log.jsonl")
+    with open(log_path, "w", encoding="utf-8") as _:
+        pass
+
+    eval_every = max(int(cfg.eval_every), 1)
+    entropy_scale = max(abs(float(cfg.target_entropy)), 1e-6)
+    score_threshold = cfg.es_rel_improve_tol + cfg.es_critic_cv_tol + (cfg.es_entropy_tol / entropy_scale)
+    agent_summaries = []
+
+    valid_states = states[~np.isnan(states).any(axis=1)]
+    if valid_states.shape[0] == 0:
+        raise ValueError("No valid states after NaN filtering.")
+
+    for agent_idx, agent in enumerate(agents):
+        pbar = trange(cfg.updates, desc=f"agent {agent_idx+1}/{cfg.ensemble_n}", leave=False)
+        eval_history = []
+        converged_streak = 0
+        early_stopped = False
+        stop_step = cfg.updates
+        final_step = 0
+
+        for step in pbar:
+            batch = replay.sample(cfg.batch_size, agent.device)
+            m = agent.update(batch)
+            final_step = step + 1
+
+            if (step + 1) % 200 == 0:
+                pbar.set_postfix(
+                    q1=f"{m['q1_loss']:.3f}",
+                    act=f"{m['actor_loss']:.3f}",
+                    a=f"{m['alpha']:.3f}",
+                    ent=f"{m['entropy']:.3f}",
+                    streak=converged_streak,
+                )
+
+            if (step + 1) % eval_every == 0:
+                probs = agent.act_prob(valid_states)
+                mean_p1 = float(probs[:, 1].mean()) if probs.shape[0] else 0.0
+
+                rec = {
+                    "agent": agent_idx,
+                    "step": step + 1,
+                    **m,
+                    "critic_loss": float(0.5 * (m["q1_loss"] + m["q2_loss"])),
+                    "entropy_gap": float(abs(m["entropy"] - cfg.target_entropy)),
+                    "mean_prob_action1": mean_p1,
+                }
+                eval_history.append(rec)
+
+                conv = compute_convergence_metrics(
+                    eval_history=eval_history,
+                    window=cfg.es_window,
+                    target_entropy=cfg.target_entropy,
+                    rel_improve_tol=cfg.es_rel_improve_tol,
+                    critic_cv_tol=cfg.es_critic_cv_tol,
+                    entropy_tol=cfg.es_entropy_tol,
+                )
+                rec.update(conv)
+
+                if rec["converged_now"]:
+                    converged_streak += 1
+                else:
+                    converged_streak = 0
+                rec["converged_streak"] = int(converged_streak)
+
+                with open(log_path, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+                if cfg.early_stop and (step + 1) >= cfg.es_min_steps and converged_streak >= cfg.es_patience:
+                    early_stopped = True
+                    stop_step = step + 1
+                    print(
+                        f"[early-stop] agent {agent_idx} at step={stop_step} "
+                        f"(score={rec['convergence_score']:.4f}, streak={converged_streak})"
+                    )
+                    break
+
+        if not early_stopped:
+            stop_step = final_step
+
+        agent.save(os.path.join(cfg.out_dir, "checkpoints", f"agent_{agent_idx:02d}.pt"))
+
+        plot_path = save_agent_convergence_plot(
+            out_dir=cfg.out_dir,
+            agent_idx=agent_idx,
+            eval_history=eval_history,
+            target_entropy=cfg.target_entropy,
+            score_threshold=score_threshold,
+            stop_step=stop_step,
+            early_stopped=early_stopped,
+        )
+        if plot_path is not None:
+            print(f"[plot] Agent {agent_idx} convergence figure: {plot_path}")
+
+        summary_item = {
+            "agent": agent_idx,
+            "early_stopped": bool(early_stopped),
+            "stop_step": int(stop_step),
+            "eval_points": int(len(eval_history)),
+            "score_threshold": float(score_threshold),
+            "plot_path": plot_path,
+        }
+        if len(eval_history):
+            summary_item["last_eval"] = eval_history[-1]
+        agent_summaries.append(summary_item)
+
+    with open(os.path.join(cfg.out_dir, "agent_stop_summary.json"), "w", encoding="utf-8") as f:
+        json.dump(agent_summaries, f, ensure_ascii=False, indent=2)
+
+    p = eval_ensemble_prob(agents, states, cfg.device)
+    if p.shape[0]:
+        vote = (p[:, 1] > 0.5).astype(np.int64)
+        summary = {
+            "ensemble_mean_prob_action1": float(p[:, 1].mean()),
+            "ensemble_vote_action1_ratio": float(vote.mean()),
+            "valid_states": int(p.shape[0]),
+        }
+    else:
+        summary = {"ensemble_mean_prob_action1": 0.0, "ensemble_vote_action1_ratio": 0.0, "valid_states": 0}
+
+    with open(os.path.join(cfg.out_dir, "ensemble_summary.json"), "w", encoding="utf-8") as f:
+        json.dump(summary, f, ensure_ascii=False, indent=2)
+
+    print("Training finished. Output dir:", cfg.out_dir)
+    print("Ensemble summary:", summary)
+
+
+if __name__ == "__main__":
+    main()

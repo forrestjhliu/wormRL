@@ -1,93 +1,121 @@
-# WormRL
+﻿# SAC Offline Training + Online Integration Guide
 
+本项目用于：
+1. 从历史神经信号与打光记录中离线训练离散动作 SAC 策略。
+2. 输出可复用的模型产物（PCA、目标状态、checkpoint）。
+3. 为在线闭环系统提供可对接的策略模块。
 
+## 目录结构
 
-## Getting started
-
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
-
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
-
-## Add your files
-
-* [Create](https://docs.gitlab.com/user/project/repository/web_editor/#create-a-file) or [upload](https://docs.gitlab.com/user/project/repository/web_editor/#upload-a-file) files
-* [Add files using the command line](https://docs.gitlab.com/topics/git/add_files/#add-files-to-a-git-repository) or push an existing Git repository with the following command:
-
+```text
+framework/
+├─ sac/                         # 训练与基线核心代码
+│  ├─ train_sac.py              # SAC 训练入口
+│  ├─ naive_policy_baseline.py  # Naive baseline 入口
+│  ├─ data_utils.py             # H5 读取、PCA、replay 构建
+│  ├─ sac_agent.py              # 离散 SAC 模型与 Replay
+│  └─ config.py                 # 训练配置与 CLI 参数默认值
+├─ scripts/                     # 可视化与分析脚本
+├─ data/                        # 本地数据（默认忽略提交）
+├─ outputs/                     # 训练输出与日志（默认忽略提交）
+├─ CBMI-pipeline-python-main/   # 上游 CBMI 代码
+└─ README.md
 ```
-cd existing_repo
-git remote add origin https://git.ustc.edu.cn/Wenlab/wormrl.git
-git branch -M main
-git push -uf origin main
+
+## 环境要求
+
+- Python >= 3.9
+- 推荐依赖：`requirements.txt`
+
+安装依赖：
+
+```bash
+pip install -r requirements.txt
 ```
 
-## Integrate with your tools
+## 数据格式要求
 
-* [Set up project integrations](https://git.ustc.edu.cn/Wenlab/wormrl/-/settings/integrations)
+训练入口默认支持两种 H5：
 
-## Collaborate with your team
+1. `data_loader_saved.h5`（推荐）
+- `data_loader/dataframes/ratio/ori_dataframe/table`
+- `data_loader/highlight_data/light_on_interval_in_volume`
 
-* [Invite team members and collaborators](https://docs.gitlab.com/user/project/members/)
-* [Create a new merge request](https://docs.gitlab.com/user/project/merge_requests/creating_merge_requests/)
-* [Automatically close issues from merge requests](https://docs.gitlab.com/user/project/issues/managing_issues/#closing-issues-automatically)
-* [Enable merge request approvals](https://docs.gitlab.com/user/project/merge_requests/approvals/)
-* [Set auto-merge](https://docs.gitlab.com/user/project/merge_requests/auto_merge/)
+2. 兼容旧结构（`D/ratio` + `E` 或相关兼容字段）
 
-## Test and Deploy
+`data_utils.load_h5()` 会自动做字段兼容和时间轴对齐。
 
-Use the built-in continuous integration in GitLab.
+## 快速开始
 
-* [Get started with GitLab CI/CD](https://docs.gitlab.com/ci/quick_start/)
-* [Analyze your code for known vulnerabilities with Static Application Security Testing (SAST)](https://docs.gitlab.com/user/application_security/sast/)
-* [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/topics/autodevops/requirements/)
-* [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/user/clusters/agent/)
-* [Set up protected environments](https://docs.gitlab.com/ci/environments/protected_environments/)
+### 1) 训练 SAC
 
-***
+```bash
+python -m sac.train_sac \
+  --h5_path "data/Raw Data/20260311/data_loader_saved.h5" \
+  --out_dir "outputs/runs_discrete_sac" \
+  --device "cuda:0"
+```
 
-# Editing this README
+常用参数：
+- `--ensemble_n`：集成 agent 数量
+- `--updates`：每个 agent 的训练步数
+- `--eval_every`：评估间隔
+- `--early_stop` / `--no-early_stop`：是否早停
+- `--pca_dim`、`--stack_frames`：状态构造维度
+- `--target_mode`：`mean_last` / `from_index` / `from_file`
 
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thanks to [makeareadme.com](https://www.makeareadme.com/) for this template.
+### 2) 运行 Naive Baseline
 
-## Suggestions for a good README
+```bash
+python -m sac.naive_policy_baseline \
+  --h5_path "data/Raw Data/20260311/data_loader_saved.h5" \
+  --out_dir "outputs/runs_naive_policy"
+```
 
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
+## 训练产物说明
 
-## Name
-Choose a self-explaining name for your project.
+`outputs/runs_discrete_sac/` 下关键文件：
 
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
+- `config.json`：训练参数快照
+- `dataset_stats.json`：数据统计
+- `target_state.npy`：目标状态向量
+- `pca_components.npy` / `pca_mean.npy`：PCA 变换参数
+- `checkpoints/agent_XX.pt`：模型权重
+- `train_log.jsonl`：训练过程日志
+- `agent_stop_summary.json`：每个 agent 的收敛摘要
+- `ensemble_summary.json`：集成策略统计
 
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
+## 与在线闭环对接建议
 
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
+在线系统建议按如下链路接入：
 
-## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
+1. 订阅实时帧（ZMQ）
+2. 对关键神经元在线降噪
+3. 复用训练时 PCA + 堆叠方式构造 state
+4. 载入 `checkpoints` 推理得到 action
+5. 将 action 映射为 LabJack 协议（仅控制 `eioStates[7]`）
 
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
+你当前已具备对接所需代码参考：
+- 接收在线帧与显示：`CBMI-pipeline-python-main/closeloop/online_show_data.py`
+- 发送 LabJack 协议：`CBMI-pipeline-python-main/closeloop/send_labjack_protocol.py`
+- 回放 ZMQ 测试数据：`CBMI-pipeline-python-main/debug/replay_zmq_messages_with_drop.py`
+- 在线降噪类：`CBMI-pipeline-python-main/result_analyze/filter.py` 中 `OnlineMedianSGDenoiser`
 
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
+## 常见问题
 
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
+1. `TypeError: unsupported operand type(s) for |`  
+说明 Python 版本过低，请升级到 3.10+。
 
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
+2. 找不到输入 H5 文件  
+确认路径是否在 `data/Raw Data/...`，并检查命令中的 `--h5_path`。
 
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
+3. CUDA 不可用  
+可先使用 `--device cpu` 验证流程。
 
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
+## 开发约定
 
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
+- `data/`、`outputs/`、模型权重与大文件默认通过 `.gitignore` 忽略。
+- 建议通过模块方式运行：
+  - `python -m sac.train_sac`
+  - `python -m sac.naive_policy_baseline`
 
-## License
-For open source projects, say how it is licensed.
-
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
