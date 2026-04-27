@@ -31,7 +31,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--input-pkl",
         type=Path,
-        default=Path("zmq_messages.pkl"),
+        default=Path("data\example_data\zmq_messages.pkl"),
         help="Path to replay message pickle file.",
     )
     parser.add_argument(
@@ -43,7 +43,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--train-h5-path",
         type=Path,
-        default=Path("data/Raw Data/20260311/data_loader_saved.h5"),
+        default=Path("data/Raw_Data/20260311/data_loader_saved.h5"),
         help="Training h5 used to derive offline neuron-id order.",
     )
     parser.add_argument(
@@ -344,7 +344,7 @@ def load_ensemble_agents(
             target_entropy=target_entropy,
             device=device,
         )
-        ckpt = torch.load(str(ckpt_path), map_location=device)
+        ckpt = torch.load(str(ckpt_path), map_location=device, weights_only=False)
         agent.actor.load_state_dict(ckpt["actor"])
         agent.q1.load_state_dict(ckpt["q1"])
         agent.q2.load_state_dict(ckpt["q2"])

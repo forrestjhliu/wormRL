@@ -10,11 +10,11 @@ from tqdm import trange
 try:
     from .config import add_train_args, set_seed, train_config_from_args
     from .data_utils import build_offline_replay, build_states, load_h5, select_target
-    from .sac_agent import DiscreteSACAgent, eval_ensemble_prob
+    from .sac_agent import FastReplay, VectorizedSACEnsemble
 except ImportError:
     from config import add_train_args, set_seed, train_config_from_args
     from data_utils import build_offline_replay, build_states, load_h5, select_target
-    from sac_agent import DiscreteSACAgent, eval_ensemble_prob
+    from sac_agent import FastReplay, VectorizedSACEnsemble
 
 
 def print_cuda_debug_info() -> None:
@@ -200,27 +200,31 @@ def main():
         json.dump(stats, f, ensure_ascii=False, indent=2)
 
     state_dim = states.shape[1]
-    agents = []
-    for _ in range(cfg.ensemble_n):
-        agents.append(
-            DiscreteSACAgent(
-                state_dim=state_dim,
-                act_dim=2,
-                hidden=cfg.hidden,
-                lr_actor=cfg.lr_actor,
-                lr_critic=cfg.lr_critic,
-                lr_alpha=cfg.lr_alpha,
-                gamma=cfg.gamma,
-                tau=cfg.tau,
-                target_entropy=cfg.target_entropy,
-                device=cfg.device,
-            )
-        )
 
     if len(replay) <= 0:
         raise ValueError("No transitions in replay; check input data and stack_frames.")
     if len(replay) < cfg.warmup_samples:
         cfg.warmup_samples = int(len(replay))
+
+    # 将 replay buffer 一次性搬到 GPU
+    device = torch.device(cfg.device)
+    fast_replay = FastReplay.from_replay(replay, device)
+    del replay  # 释放 CPU 副本
+
+    # 创建向量化 ensemble：N 个 agent 共享一次前向/反向
+    ensemble = VectorizedSACEnsemble(
+        n_agents=cfg.ensemble_n,
+        state_dim=state_dim,
+        act_dim=2,
+        hidden=cfg.hidden,
+        lr_actor=cfg.lr_actor,
+        lr_critic=cfg.lr_critic,
+        lr_alpha=cfg.lr_alpha,
+        gamma=cfg.gamma,
+        tau=cfg.tau,
+        target_entropy=cfg.target_entropy,
+        device=cfg.device,
+    )
 
     log_path = os.path.join(cfg.out_dir, "train_log.jsonl")
     with open(log_path, "w", encoding="utf-8") as _:
@@ -229,50 +233,63 @@ def main():
     eval_every = max(int(cfg.eval_every), 1)
     entropy_scale = max(abs(float(cfg.target_entropy)), 1e-6)
     score_threshold = cfg.es_rel_improve_tol + cfg.es_critic_cv_tol + (cfg.es_entropy_tol / entropy_scale)
-    agent_summaries = []
 
     valid_states = states[~np.isnan(states).any(axis=1)]
     if valid_states.shape[0] == 0:
         raise ValueError("No valid states after NaN filtering.")
 
-    for agent_idx, agent in enumerate(agents):
-        pbar = trange(cfg.updates, desc=f"agent {agent_idx+1}/{cfg.ensemble_n}", leave=False)
-        eval_history = []
-        converged_streak = 0
-        early_stopped = False
-        stop_step = cfg.updates
-        final_step = 0
+    # 每个 agent 独立跟踪收敛状态
+    n_agents = cfg.ensemble_n
+    per_agent = {
+        "eval_history": [[] for _ in range(n_agents)],
+        "converged_streak": [0] * n_agents,
+        "early_stopped": [False] * n_agents,
+        "stop_step": [cfg.updates] * n_agents,
+    }
+    active_mask = torch.ones(n_agents, dtype=torch.bool, device=device)
 
-        for step in pbar:
-            batch = replay.sample(cfg.batch_size, agent.device)
-            m = agent.update(batch)
-            final_step = step + 1
+    pbar = trange(cfg.updates, desc="ensemble", leave=True)
+    for step in pbar:
+        # 一次采集 N 个不同的 batch，一次 update 处理所有 agent
+        batch = fast_replay.sample_multi_agent(n_agents, cfg.batch_size)
+        avg_m, per_m = ensemble.update(batch, active_mask)
 
-            if (step + 1) % 200 == 0:
-                pbar.set_postfix(
-                    q1=f"{m['q1_loss']:.3f}",
-                    act=f"{m['actor_loss']:.3f}",
-                    a=f"{m['alpha']:.3f}",
-                    ent=f"{m['entropy']:.3f}",
-                    streak=converged_streak,
-                )
+        # 进度条显示平均指标
+        if (step + 1) % 200 == 0:
+            n_active = max(int(active_mask.sum().item()), 1)
+            pbar.set_postfix(
+                q1=f"{avg_m['q1_loss']:.3f}",
+                act=f"{avg_m['actor_loss']:.3f}",
+                active=f"{n_active}/{n_agents}",
+            )
 
-            if (step + 1) % eval_every == 0:
-                probs = agent.act_prob(valid_states)
-                mean_p1 = float(probs[:, 1].mean()) if probs.shape[0] else 0.0
+        # ---- 评估与收敛检测 ----
+        if (step + 1) % eval_every == 0:
+            # 所有 agent 同时推理 [N, V, 2]
+            all_probs = ensemble.act_prob_per_agent(valid_states)  # [N, V, 2]
+
+            for agent_idx in range(n_agents):
+                if not active_mask[agent_idx]:
+                    continue
+
+                mean_p1 = float(all_probs[agent_idx, :, 1].mean()) if all_probs.shape[1] else 0.0
 
                 rec = {
                     "agent": agent_idx,
                     "step": step + 1,
-                    **m,
-                    "critic_loss": float(0.5 * (m["q1_loss"] + m["q2_loss"])),
-                    "entropy_gap": float(abs(m["entropy"] - cfg.target_entropy)),
+                    "q1_loss": float(per_m["q1_loss"][agent_idx].item()),
+                    "q2_loss": float(per_m["q2_loss"][agent_idx].item()),
+                    "actor_loss": float(per_m["actor_loss"][agent_idx].item()),
+                    "alpha": float(per_m["alpha"][agent_idx].item()),
+                    "entropy": float(per_m["entropy"][agent_idx].item()),
+                    "critic_loss": float(0.5 * (per_m["q1_loss"][agent_idx].item() + per_m["q2_loss"][agent_idx].item())),
+                    "entropy_gap": float(abs(per_m["entropy"][agent_idx].item() - cfg.target_entropy)),
                     "mean_prob_action1": mean_p1,
                 }
-                eval_history.append(rec)
+                per_agent["eval_history"][agent_idx].append(rec)
 
                 conv = compute_convergence_metrics(
-                    eval_history=eval_history,
+                    eval_history=per_agent["eval_history"][agent_idx],
                     window=cfg.es_window,
                     target_entropy=cfg.target_entropy,
                     rel_improve_tol=cfg.es_rel_improve_tol,
@@ -282,56 +299,67 @@ def main():
                 rec.update(conv)
 
                 if rec["converged_now"]:
-                    converged_streak += 1
+                    per_agent["converged_streak"][agent_idx] += 1
                 else:
-                    converged_streak = 0
-                rec["converged_streak"] = int(converged_streak)
+                    per_agent["converged_streak"][agent_idx] = 0
+                rec["converged_streak"] = int(per_agent["converged_streak"][agent_idx])
 
                 with open(log_path, "a", encoding="utf-8") as f:
                     f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
-                if cfg.early_stop and (step + 1) >= cfg.es_min_steps and converged_streak >= cfg.es_patience:
-                    early_stopped = True
-                    stop_step = step + 1
+                if (cfg.early_stop and (step + 1) >= cfg.es_min_steps
+                        and per_agent["converged_streak"][agent_idx] >= cfg.es_patience):
+                    per_agent["early_stopped"][agent_idx] = True
+                    per_agent["stop_step"][agent_idx] = step + 1
+                    active_mask[agent_idx] = False
                     print(
-                        f"[early-stop] agent {agent_idx} at step={stop_step} "
-                        f"(score={rec['convergence_score']:.4f}, streak={converged_streak})"
+                        f"[early-stop] agent {agent_idx} at step={step + 1} "
+                        f"(score={rec['convergence_score']:.4f}, "
+                        f"streak={per_agent['converged_streak'][agent_idx]})"
                     )
-                    break
 
-        if not early_stopped:
-            stop_step = final_step
+            # 所有 agent 都已收敛则提前结束
+            if not active_mask.any():
+                print(f"[early-stop] all agents converged at step {step + 1}")
+                break
 
-        agent.save(os.path.join(cfg.out_dir, "checkpoints", f"agent_{agent_idx:02d}.pt"))
+    # ---- 保存 checkpoint 与收敛图 ----
+    agent_summaries = []
+    for agent_idx in range(n_agents):
+        stop_step = per_agent["stop_step"][agent_idx]
+        early = per_agent["early_stopped"][agent_idx]
+        ensemble.save_agent(agent_idx, os.path.join(cfg.out_dir, "checkpoints", f"agent_{agent_idx:02d}.pt"))
 
         plot_path = save_agent_convergence_plot(
             out_dir=cfg.out_dir,
             agent_idx=agent_idx,
-            eval_history=eval_history,
+            eval_history=per_agent["eval_history"][agent_idx],
             target_entropy=cfg.target_entropy,
             score_threshold=score_threshold,
             stop_step=stop_step,
-            early_stopped=early_stopped,
+            early_stopped=early,
         )
         if plot_path is not None:
-            print(f"[plot] Agent {agent_idx} convergence figure: {plot_path}")
+            print(f"[plot] Agent {agent_idx:02d} convergence figure: {plot_path}")
 
         summary_item = {
             "agent": agent_idx,
-            "early_stopped": bool(early_stopped),
+            "early_stopped": bool(early),
             "stop_step": int(stop_step),
-            "eval_points": int(len(eval_history)),
+            "eval_points": int(len(per_agent["eval_history"][agent_idx])),
             "score_threshold": float(score_threshold),
             "plot_path": plot_path,
         }
-        if len(eval_history):
-            summary_item["last_eval"] = eval_history[-1]
+        h = per_agent["eval_history"][agent_idx]
+        if len(h):
+            summary_item["last_eval"] = h[-1]
         agent_summaries.append(summary_item)
 
     with open(os.path.join(cfg.out_dir, "agent_stop_summary.json"), "w", encoding="utf-8") as f:
         json.dump(agent_summaries, f, ensure_ascii=False, indent=2)
 
-    p = eval_ensemble_prob(agents, states, cfg.device)
+    # ---- 集成评估 ----
+    p = ensemble.act_prob(valid_states)
     if p.shape[0]:
         vote = (p[:, 1] > 0.5).astype(np.int64)
         summary = {

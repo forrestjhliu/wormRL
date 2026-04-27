@@ -7,9 +7,10 @@ from typing import Optional
 import numpy as np
 import torch
 
+
 TARGET_MODE_CHOICES = ("mean_last", "from_index", "from_file")
 SIGNAL_SOURCE_CHOICES = ("green", "red", "ratio")
-
+DEFAULT_SIGNAL_SOURCE = "green"
 
 
 def set_seed(seed: int) -> None:
@@ -26,8 +27,8 @@ class TrainConfig:
     Edit defaults here to try different training hyperparameters.
     """
 
-    h5_path: str = os.path.join("data", "Raw Data", "20260311", "data_loader_saved.h5")
-    signal_source: str = "green"
+    h5_path: str = os.path.join("data", "Raw_Data", "20260311", "data_loader_saved.h5")
+    signal_source: str = DEFAULT_SIGNAL_SOURCE
     out_dir: str = os.path.join("outputs", "runs_discrete_sac")
     device: str = "auto"
     seed: int = 0
@@ -52,7 +53,7 @@ class TrainConfig:
     reward_on_action_only: bool = True
     reward_clip: float = 5.0
 
-    ensemble_n: int = 10
+    ensemble_n: int = 20
     eval_every: int = 500
 
     early_stop: bool = True
