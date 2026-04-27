@@ -9,9 +9,7 @@ import torch
 
 TARGET_MODE_CHOICES = ("mean_last", "from_index", "from_file")
 SIGNAL_SOURCE_CHOICES = ("green", "red", "ratio")
-DEFAULT_SIGNAL_SOURCE = "green"
-if DEFAULT_SIGNAL_SOURCE not in SIGNAL_SOURCE_CHOICES:
-    raise ValueError(f"DEFAULT_SIGNAL_SOURCE must be one of {SIGNAL_SOURCE_CHOICES}")
+
 
 
 def set_seed(seed: int) -> None:
@@ -29,8 +27,7 @@ class TrainConfig:
     """
 
     h5_path: str = os.path.join("data", "Raw Data", "20260311", "data_loader_saved.h5")
-    # Change this one value to choose the default neural signal channel everywhere.
-    signal_source: str = DEFAULT_SIGNAL_SOURCE
+    signal_source: str = "green"
     out_dir: str = os.path.join("outputs", "runs_discrete_sac")
     device: str = "auto"
     seed: int = 0
@@ -41,7 +38,8 @@ class TrainConfig:
     gamma: float = 0.99
     tau: float = 0.005
     batch_size: int = 128
-    updates: int = 10000
+    updates: int = 16000
+
     warmup_samples: int = 1024
     replay_size: int = 200000
 
@@ -49,13 +47,13 @@ class TrainConfig:
     lr_critic: float = 3e-4
     lr_alpha: float = 3e-4
     hidden: int = 64
-    target_entropy: float = float(-math.log(1.0 / 2.0) * 0.98)
+    target_entropy: float = float(0.45)
 
     reward_on_action_only: bool = True
     reward_clip: float = 5.0
 
     ensemble_n: int = 10
-    eval_every: int = 2000
+    eval_every: int = 500
 
     early_stop: bool = True
     es_min_steps: int = 4000
