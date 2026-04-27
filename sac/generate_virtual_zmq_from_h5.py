@@ -8,13 +8,18 @@ import h5py
 import numpy as np
 
 try:
+    from .config import DEFAULT_SIGNAL_SOURCE, SIGNAL_SOURCE_CHOICES
+except ImportError:
+    from config import DEFAULT_SIGNAL_SOURCE, SIGNAL_SOURCE_CHOICES
+
+try:
     import zmq
 except Exception:
     zmq = None
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-VALID_SOURCES = ("green", "red", "ratio", "zero")
+VALID_SOURCES = SIGNAL_SOURCE_CHOICES + ("zero",)
 
 
 def parse_args() -> argparse.Namespace:
@@ -43,12 +48,20 @@ def parse_args() -> argparse.Namespace:
         help="Signal field in table, e.g. all_raw_signals / post_processed_signal.",
     )
     parser.add_argument(
+        "--signal-source",
+        "--signal_source",
+        dest="signal_source",
+        choices=SIGNAL_SOURCE_CHOICES,
+        default=DEFAULT_SIGNAL_SOURCE,
+        help="Canonical signal source for neuron ids/times and the default output channel.",
+    )
+    parser.add_argument(
         "--output-channel-sources",
         type=str,
-        default="green,red,ratio",
+        default=None,
         help=(
             "Exactly 3 comma-separated sources for output fluorescence channels. "
-            f"Each source in {VALID_SOURCES}. Example: zero,red,zero for red-only testing."
+            f"Each source in {VALID_SOURCES}. If omitted, use <signal-source>,zero,zero."
         ),
     )
     parser.add_argument(
@@ -107,8 +120,11 @@ def parse_output_sources(raw: str) -> Tuple[str, str, str]:
     return (parts[0], parts[1], parts[2])
 
 
-def extract_ids_and_times(h5f: h5py.File) -> Tuple[np.ndarray, np.ndarray]:
-    table = h5f["data_loader/dataframes/ratio/ori_dataframe/table"][:]
+def extract_ids_and_times(h5f: h5py.File, signal_source: str) -> Tuple[np.ndarray, np.ndarray]:
+    table_key = f"data_loader/dataframes/{signal_source}/ori_dataframe/table"
+    if table_key not in h5f:
+        raise KeyError(f"Missing table: {table_key}")
+    table = h5f[table_key][:]
 
     ids_raw = np.asarray(table["id"], dtype=np.float64)
     times_raw = np.asarray(table["time"], dtype=np.float64)
@@ -125,7 +141,7 @@ def extract_ids_and_times(h5f: h5py.File) -> Tuple[np.ndarray, np.ndarray]:
     unique_ids = np.unique(ids)
     unique_times = np.unique(times)
     if unique_ids.size <= 0 or unique_times.size <= 0:
-        raise ValueError("Failed to extract non-empty ids/times from offline h5.")
+        raise ValueError(f"Failed to extract non-empty ids/times from offline h5 source={signal_source}.")
     return unique_ids, unique_times
 
 
@@ -260,15 +276,17 @@ def main() -> None:
     args = parse_args()
     h5_path = resolve_input_path(args.h5_path, "h5")
     output_pkl = resolve_output_path(args.output_pkl)
-    src0, src1, src2 = parse_output_sources(args.output_channel_sources)
+    output_sources = args.output_channel_sources or f"{args.signal_source},zero,zero"
+    src0, src1, src2 = parse_output_sources(output_sources)
 
     print(f"[GEN] h5={h5_path}")
     print(f"[GEN] output_pkl={output_pkl}")
+    print(f"[GEN] signal_source={args.signal_source}")
     print(f"[GEN] output_channel_sources=({src0}, {src1}, {src2})")
     print(f"[GEN] signal_field={args.signal_field}, fill_missing={args.fill_missing}")
 
     with h5py.File(h5_path, "r") as h5f:
-        unique_ids, unique_times = extract_ids_and_times(h5f)
+        unique_ids, unique_times = extract_ids_and_times(h5f, signal_source=args.signal_source)
         needed_sources = sorted(set([s for s in (src0, src1, src2) if s != "zero"]))
         source_matrix: Dict[str, np.ndarray] = {}
         for source in needed_sources:

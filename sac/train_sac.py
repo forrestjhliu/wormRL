@@ -180,7 +180,7 @@ def main():
         json.dump(asdict(cfg), f, ensure_ascii=False, indent=2)
 
     set_seed(cfg.seed)
-    ratio, e = load_h5(cfg.h5_path)
+    ratio, e = load_h5(cfg.h5_path, signal_source=cfg.signal_source)
     states, pca = build_states(ratio, pca_dim=cfg.pca_dim, stack_frames=cfg.stack_frames)
     target = select_target(states, cfg.target_mode, cfg.target_index, cfg.target_file)
 

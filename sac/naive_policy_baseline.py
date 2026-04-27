@@ -6,10 +6,10 @@ from typing import Any, Optional
 import numpy as np
 
 try:
-    from .config import TARGET_MODE_CHOICES, TrainConfig
+    from .config import SIGNAL_SOURCE_CHOICES, TARGET_MODE_CHOICES, TrainConfig
     from .data_utils import build_states, load_h5, select_target
 except ImportError:
-    from config import TARGET_MODE_CHOICES, TrainConfig
+    from config import SIGNAL_SOURCE_CHOICES, TARGET_MODE_CHOICES, TrainConfig
     from data_utils import build_states, load_h5, select_target
 
 
@@ -320,6 +320,14 @@ def parse_args() -> argparse.Namespace:
     defaults = TrainConfig()
     ap = argparse.ArgumentParser(description="Naive baseline policy for comparing against RL policy.")
     ap.add_argument("--h5_path", type=str, default=defaults.h5_path, help="Input h5 data path.")
+    ap.add_argument(
+        "--signal_source",
+        "--signal-source",
+        type=str,
+        default=defaults.signal_source,
+        choices=SIGNAL_SOURCE_CHOICES,
+        help="Neural signal source in data_loader_saved.h5.",
+    )
     ap.add_argument("--out_dir", type=str, default=os.path.join("outputs", "runs_naive_policy"), help="Output directory.")
 
     ap.add_argument("--pca_dim", type=int, default=defaults.pca_dim)
@@ -358,7 +366,7 @@ def main() -> None:
     args = parse_args()
     os.makedirs(args.out_dir, exist_ok=True)
 
-    ratio, e = load_h5(args.h5_path)
+    ratio, e = load_h5(args.h5_path, signal_source=args.signal_source)
     states, _ = build_states(ratio, pca_dim=args.pca_dim, stack_frames=args.stack_frames)
     target_state = select_target(states, args.target_mode, args.target_index, args.target_file)
 

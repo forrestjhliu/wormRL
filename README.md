@@ -18,7 +18,7 @@ framework/
 ├─ scripts/                     # 可视化与分析脚本
 ├─ data/                        # 本地数据（默认忽略提交）
 ├─ outputs/                     # 训练输出与日志（默认忽略提交）
-├─ CBMI-pipeline-python-main/   # 上游 CBMI 代码
+├─ CBMI-pipeline-python-main/   # 可选参考的上游 CBMI 代码（本项目不直接 import）
 └─ README.md
 ```
 
@@ -38,12 +38,12 @@ pip install -r requirements.txt
 训练入口默认支持两种 H5：
 
 1. `data_loader_saved.h5`（推荐）
-- `data_loader/dataframes/ratio/ori_dataframe/table`
+- `data_loader/dataframes/{green,red,ratio}/ori_dataframe/table`
 - `data_loader/highlight_data/light_on_interval_in_volume`
 
-2. 兼容旧结构（`D/ratio` + `E` 或相关兼容字段）
+2. 兼容旧结构（`D/{green,red,ratio}` + `E` 或相关兼容字段；旧数据通常只有 `ratio`）
 
-`data_utils.load_h5()` 会自动做字段兼容和时间轴对齐。
+`data_utils.load_h5()` 会自动做字段兼容和时间轴对齐。默认通道只需要改 `sac/config.py` 里的 `DEFAULT_SIGNAL_SOURCE`，可选值为 `green` / `red` / `ratio`；命令行也可以临时用 `--signal_source` 覆盖。
 
 ## 快速开始
 
@@ -52,12 +52,14 @@ pip install -r requirements.txt
 ```bash
 python -m sac.train_sac \
   --h5_path "data/Raw Data/20260311/data_loader_saved.h5" \
+  --signal_source green \
   --out_dir "outputs/runs_discrete_sac" \
   --device "cuda:0"
 ```
 
 常用参数：
 - `--ensemble_n`：集成 agent 数量
+- `--signal_source`：训练信号源，支持 `green` / `red` / `ratio`，默认来自 `sac/config.py` 的 `DEFAULT_SIGNAL_SOURCE`
 - `--updates`：每个 agent 的训练步数
 - `--eval_every`：评估间隔
 - `--early_stop` / `--no-early_stop`：是否早停
@@ -69,6 +71,7 @@ python -m sac.train_sac \
 ```bash
 python -m sac.naive_policy_baseline \
   --h5_path "data/Raw Data/20260311/data_loader_saved.h5" \
+  --signal_source green \
   --out_dir "outputs/runs_naive_policy"
 ```
 
@@ -94,6 +97,8 @@ python -m sac.naive_policy_baseline \
 3. 复用训练时 PCA + 堆叠方式构造 state
 4. 载入 `checkpoints` 推理得到 action
 5. 将 action 映射为 LabJack 协议（仅控制 `eioStates[7]`）
+
+`sac.mainline_replay` 默认从训练目录的 `config.json` 读取 `signal_source`；老模型没有该字段时回退到 `sac/config.py` 的 `DEFAULT_SIGNAL_SOURCE`。默认 `--channel-index 0`，因此在线/回放消息的 `fluorescence[:, 0]` 应该放训练使用的信号源；如果真实在线消息列顺序不同，可以显式传 `--channel-index`。
 
 你当前已具备对接所需代码参考：
 - 接收在线帧与显示：`CBMI-pipeline-python-main/closeloop/online_show_data.py`

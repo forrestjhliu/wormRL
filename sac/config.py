@@ -8,6 +8,10 @@ import numpy as np
 import torch
 
 TARGET_MODE_CHOICES = ("mean_last", "from_index", "from_file")
+SIGNAL_SOURCE_CHOICES = ("green", "red", "ratio")
+DEFAULT_SIGNAL_SOURCE = "green"
+if DEFAULT_SIGNAL_SOURCE not in SIGNAL_SOURCE_CHOICES:
+    raise ValueError(f"DEFAULT_SIGNAL_SOURCE must be one of {SIGNAL_SOURCE_CHOICES}")
 
 
 def set_seed(seed: int) -> None:
@@ -25,6 +29,8 @@ class TrainConfig:
     """
 
     h5_path: str = os.path.join("data", "Raw Data", "20260311", "data_loader_saved.h5")
+    # Change this one value to choose the default neural signal channel everywhere.
+    signal_source: str = DEFAULT_SIGNAL_SOURCE
     out_dir: str = os.path.join("outputs", "runs_discrete_sac")
     device: str = "auto"
     seed: int = 0
@@ -72,6 +78,7 @@ def add_train_args(ap: argparse.ArgumentParser, defaults: Optional[TrainConfig] 
     cfg = defaults or TrainConfig()
 
     ap.add_argument("--h5_path", type=str, default=cfg.h5_path)
+    ap.add_argument("--signal_source", "--signal-source", type=str, default=cfg.signal_source, choices=SIGNAL_SOURCE_CHOICES)
     ap.add_argument("--out_dir", type=str, default=cfg.out_dir)
     ap.add_argument("--device", type=str, default=cfg.device)
     ap.add_argument("--seed", type=int, default=cfg.seed)

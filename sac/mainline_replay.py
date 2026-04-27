@@ -12,8 +12,10 @@ import numpy as np
 import torch
 
 try:
+    from .config import DEFAULT_SIGNAL_SOURCE, SIGNAL_SOURCE_CHOICES
     from .sac_agent import DiscreteSACAgent
 except ImportError:
+    from config import DEFAULT_SIGNAL_SOURCE, SIGNAL_SOURCE_CHOICES
     from sac_agent import DiscreteSACAgent
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -60,7 +62,15 @@ def parse_args() -> argparse.Namespace:
         "--channel-index",
         type=int,
         default=0,
-        help="Fluorescence channel index used for control (default=0).",
+        help="Fluorescence channel index used for control (default=0, expected selected signal source).",
+    )
+    parser.add_argument(
+        "--signal-source",
+        "--signal_source",
+        dest="signal_source",
+        choices=SIGNAL_SOURCE_CHOICES,
+        default=None,
+        help="Training signal source for offline neuron-id order. If omitted, read run_dir/config.json, fallback config default.",
     )
     parser.add_argument(
         "--action-threshold",
@@ -142,15 +152,17 @@ def resolve_output_path(path: Path) -> Path:
     return (PROJECT_ROOT / raw).resolve()
 
 
-def load_offline_neuron_ids(train_h5_path: Path) -> np.ndarray:
+def load_offline_neuron_ids(train_h5_path: Path, signal_source: str = DEFAULT_SIGNAL_SOURCE) -> np.ndarray:
     """
     Rebuild the exact offline feature id order:
-    sorted(unique(valid ids)) from data_loader ratio table.
+    sorted(unique(valid ids)) from the selected data_loader signal table.
     """
     if not train_h5_path.exists():
         raise FileNotFoundError(f"train h5 not found: {train_h5_path}")
+    if signal_source not in SIGNAL_SOURCE_CHOICES:
+        raise ValueError(f"signal_source must be one of {SIGNAL_SOURCE_CHOICES}, got {signal_source!r}")
 
-    table_key = "data_loader/dataframes/ratio/ori_dataframe/table"
+    table_key = f"data_loader/dataframes/{signal_source}/ori_dataframe/table"
     with h5py.File(train_h5_path, "r") as h5f:
         if table_key not in h5f:
             raise KeyError(f"missing key in train h5: {table_key}")
@@ -161,7 +173,7 @@ def load_offline_neuron_ids(train_h5_path: Path) -> np.ndarray:
     ids = np.round(ids_raw[valid]).astype(np.int64)
     unique_ids = np.unique(ids)
     if unique_ids.size <= 0:
-        raise ValueError("no valid neuron ids from train h5")
+        raise ValueError(f"no valid neuron ids from train h5 source={signal_source}")
     return unique_ids
 
 
@@ -358,6 +370,7 @@ def load_ensemble_agents(
         "hidden": hidden,
         "target_entropy": target_entropy,
         "num_agents": resolved_num_agents,
+        "signal_source": str(cfg.get("signal_source", DEFAULT_SIGNAL_SOURCE)),
         "loaded_checkpoints": loaded_ckpts,
     }
     return agents, meta
@@ -388,10 +401,13 @@ def main() -> None:
     output_csv = resolve_output_path(args.output_csv)
     output_summary_json = resolve_output_path(args.output_summary_json)
 
-    messages = load_pickled_messages(input_pkl)
-    offline_ids = load_offline_neuron_ids(train_h5_path)
     agents, agent_meta = load_ensemble_agents(run_dir, args.num_agents, device)
+    signal_source = str(args.signal_source or agent_meta.get("signal_source", DEFAULT_SIGNAL_SOURCE))
+    if signal_source not in SIGNAL_SOURCE_CHOICES:
+        raise ValueError(f"signal_source must be one of {SIGNAL_SOURCE_CHOICES}, got {signal_source!r}")
 
+    messages = load_pickled_messages(input_pkl)
+    offline_ids = load_offline_neuron_ids(train_h5_path, signal_source=signal_source)
     pca_components = np.load(run_dir / "pca_components.npy").astype(np.float32)
     pca_mean = np.load(run_dir / "pca_mean.npy").astype(np.float32).reshape(-1)
 
@@ -476,6 +492,7 @@ def main() -> None:
         "mean_coverage_ratio": float(np.mean(coverage_values) if coverage_values else 0.0),
         "median_coverage_ratio": float(np.median(coverage_values) if coverage_values else 0.0),
         "device": device,
+        "signal_source": signal_source,
         "channel_index": int(args.channel_index),
         "action_threshold": float(args.action_threshold),
         "fill_policy": str(args.fill_policy),

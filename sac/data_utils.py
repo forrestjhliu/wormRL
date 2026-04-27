@@ -6,16 +6,25 @@ from sklearn.decomposition import PCA
 import os
 
 try:
+    from .config import DEFAULT_SIGNAL_SOURCE, SIGNAL_SOURCE_CHOICES
     from .sac_agent import Replay
 except ImportError:
+    from config import DEFAULT_SIGNAL_SOURCE, SIGNAL_SOURCE_CHOICES
     from sac_agent import Replay
 
 import json
 import time
 
-
 def to_np(x: np.ndarray) -> np.ndarray:
     return np.asarray(x)
+
+
+def normalize_signal_source(signal_source: str) -> str:
+    """Normalize the H5 signal source used as the neural activity matrix."""
+    value = str(signal_source).strip().lower()
+    if value not in SIGNAL_SOURCE_CHOICES:
+        raise ValueError(f"signal_source must be one of {SIGNAL_SOURCE_CHOICES}, got {signal_source!r}")
+    return value
 
 
 def ensure_time_major(x: np.ndarray, expected_feat: Optional[int] = None) -> np.ndarray:
@@ -36,22 +45,30 @@ def ensure_time_major(x: np.ndarray, expected_feat: Optional[int] = None) -> np.
     return x.T
 
 
-def load_h5(h5_path: str) -> Tuple[np.ndarray, np.ndarray]:
-    """从 processed_data.h5 或 data_loader_saved.h5 中读取神经活动 ratio 和打光信号 E。"""
+def load_h5(h5_path: str, signal_source: str = DEFAULT_SIGNAL_SOURCE) -> Tuple[np.ndarray, np.ndarray]:
+    """Read neural activity and light signal from processed_data.h5 or data_loader_saved.h5."""
+    signal_source = normalize_signal_source(signal_source)
     # 固定写入到本文件目录，避免运行时工作目录不一致导致日志找不到
     log_dir = os.path.join("outputs", "logs")
     os.makedirs(log_dir, exist_ok=True)
     log_path = os.path.join(log_dir, "debug-474700.log")
     #region agent log (debug-474700) H0
     try:
-        print(f"[debug-474700] load_h5 called: h5_path={h5_path}, log_path={log_path}")
+        print(
+            f"[debug-474700] load_h5 called: h5_path={h5_path}, "
+            f"signal_source={signal_source}, log_path={log_path}"
+        )
         payload = {
             "sessionId": "474700",
             "runId": "pre-fix",
             "hypothesisId": "H0_load_h5_called",
             "location": "data_utils.py:load_h5",
             "message": "entered load_h5()",
-            "data": {"h5_path": h5_path, "abs_h5_path": os.path.abspath(h5_path)},
+            "data": {
+                "h5_path": h5_path,
+                "abs_h5_path": os.path.abspath(h5_path),
+                "signal_source": signal_source,
+            },
             "timestamp": int(time.time() * 1000),
         }
         with open(log_path, "a", encoding="utf-8") as lf:
@@ -66,13 +83,14 @@ def load_h5(h5_path: str) -> Tuple[np.ndarray, np.ndarray]:
 
         # 检查是否是 data_loader_saved.h5 格式
         if "data_loader" in top_level_keys:
-            return load_h5_data_loader(f)
+            return load_h5_data_loader(f, signal_source=signal_source)
 
         # 原有的 processed_data.h5 格式
         D_exists = "D" in f
         E_exists = "E" in f
         D_keys = list(f["D"].keys()) if D_exists else []
         ratio_exists = D_exists and "ratio" in f["D"]
+        signal_exists = D_exists and signal_source in f["D"]
         ratio_shape = tuple(f["D"]["ratio"].shape) if ratio_exists else None
 
         #region agent log (debug-474700) H1
@@ -105,7 +123,13 @@ def load_h5(h5_path: str) -> Tuple[np.ndarray, np.ndarray]:
                 "hypothesisId": "H2",
                 "location": "data_utils.py:load_h5",
                 "message": "checked existence of groups D and E",
-                "data": {"D_exists": D_exists, "E_exists": E_exists, "D_keys": D_keys},
+                "data": {
+                    "D_exists": D_exists,
+                    "E_exists": E_exists,
+                    "D_keys": D_keys,
+                    "signal_source": signal_source,
+                    "signal_exists": signal_exists,
+                },
                 "timestamp": int(time.time() * 1000),
             }
             with open(log_path, "a", encoding="utf-8") as lf:
@@ -121,8 +145,13 @@ def load_h5(h5_path: str) -> Tuple[np.ndarray, np.ndarray]:
                 "runId": "pre-fix",
                 "hypothesisId": "H3",
                 "location": "data_utils.py:load_h5",
-                "message": "checked existence of dataset D/ratio and basic metadata",
-                "data": {"ratio_exists": ratio_exists, "ratio_shape": ratio_shape},
+                "message": "checked existence of requested D signal and ratio metadata",
+                "data": {
+                    "signal_source": signal_source,
+                    "signal_exists": signal_exists,
+                    "ratio_exists": ratio_exists,
+                    "ratio_shape": ratio_shape,
+                },
                 "timestamp": int(time.time() * 1000),
             }
             with open(log_path, "a", encoding="utf-8") as lf:
@@ -138,7 +167,7 @@ def load_h5(h5_path: str) -> Tuple[np.ndarray, np.ndarray]:
                 "runId": "pre-fix",
                 "hypothesisId": "H1",
                 "location": "data_utils.py:load_h5",
-                "message": "inspect h5 top-level keys before reading D/ratio",
+                "message": "inspect h5 top-level keys before reading requested D signal",
                 "data": {"h5_path": h5_path, "keys": list(f.keys())},
                 "timestamp": int(time.time() * 1000),
             }
@@ -148,43 +177,53 @@ def load_h5(h5_path: str) -> Tuple[np.ndarray, np.ndarray]:
             pass
         # endregion
 
-        ratio_raw = None
+        signal_raw = None
         e_raw = None
 
-        # --- locate ratio ---
-        if D_exists and ratio_exists:
-            ratio_raw = f["D"]["ratio"][()]
+        # --- locate neural signal ---
+        if D_exists and signal_exists:
+            signal_raw = f["D"][signal_source][()]
         else:
             if "D_dsos_signal_dict" not in f:
-                raise KeyError(f"Neither D/ratio nor D_dsos_signal_dict exists. top_level_keys={top_level_keys}")
+                raise KeyError(
+                    f"Neither D/{signal_source} nor D_dsos_signal_dict exists. "
+                    f"top_level_keys={top_level_keys}"
+                )
 
             d_group = f["D_dsos_signal_dict"]
-            if "ratio" not in d_group:
-                raise KeyError(f"Missing D_dsos_signal_dict/ratio group. keys={list(d_group.keys())}")
+            if signal_source not in d_group:
+                raise KeyError(
+                    f"Missing D_dsos_signal_dict/{signal_source} group. "
+                    f"available={list(d_group.keys())}"
+                )
 
-            ratio_obj = d_group["ratio"]
-            if isinstance(ratio_obj, h5py.Dataset):
-                ratio_raw = ratio_obj[()]
+            signal_obj = d_group[signal_source]
+            if isinstance(signal_obj, h5py.Dataset):
+                signal_raw = signal_obj[()]
             else:
                 # observed structure:
-                # D_dsos_signal_dict/ratio is a Group where each numeric key (e.g. "0","1",...)
+                # D_dsos_signal_dict/{source} is a Group where each numeric key (e.g. "0","1",...)
                 # stores one vector of length T.
-                ratio_keys = list(ratio_obj.keys())
-                ratio_keys = sorted(ratio_keys, key=lambda k: int(k))
-                vectors = [to_np(ratio_obj[k][()]) for k in ratio_keys]
-                ratio_raw = np.stack(vectors, axis=0)  # (F, T)
-                print(f"[debug-474700] stacked ratio group: n_keys={len(ratio_keys)}, ratio_raw_shape={ratio_raw.shape}")
+                signal_keys = list(signal_obj.keys())
+                signal_keys = sorted(signal_keys, key=lambda k: int(k))
+                vectors = [to_np(signal_obj[k][()]) for k in signal_keys]
+                signal_raw = np.stack(vectors, axis=0)  # (F, T)
+                print(
+                    f"[debug-474700] stacked {signal_source} group: "
+                    f"n_keys={len(signal_keys)}, signal_raw_shape={signal_raw.shape}"
+                )
 
                 try:
                     payload = {
                         "sessionId": "474700",
                         "runId": "pre-fix",
-                        "hypothesisId": "H4_ratio_stack_group",
+                        "hypothesisId": "H4_signal_stack_group",
                         "location": "data_utils.py:load_h5",
-                        "message": "stacked ratio vectors from D_dsos_signal_dict/ratio group",
+                        "message": "stacked signal vectors from D_dsos_signal_dict group",
                         "data": {
-                            "ratio_keys_first_last": [str(ratio_keys[0]), str(ratio_keys[-1])] if ratio_keys else [],
-                            "ratio_raw_shape": tuple(ratio_raw.shape),
+                            "signal_source": signal_source,
+                            "signal_keys_first_last": [str(signal_keys[0]), str(signal_keys[-1])] if signal_keys else [],
+                            "signal_raw_shape": tuple(signal_raw.shape),
                         },
                         "timestamp": int(time.time() * 1000),
                     }
@@ -193,8 +232,8 @@ def load_h5(h5_path: str) -> Tuple[np.ndarray, np.ndarray]:
                 except Exception:
                     pass
 
-        ratio = ensure_time_major(ratio_raw)
-        print(f"[debug-474700] ratio ensured to time-major shape={ratio.shape}")
+        ratio = ensure_time_major(signal_raw)
+        print(f"[debug-474700] {signal_source} ensured to time-major shape={ratio.shape}")
 
         # --- locate E ---
         if E_exists:
@@ -369,9 +408,13 @@ def build_offline_replay(
     return buf, stats
 
 
-def load_h5_data_loader(f) -> Tuple[np.ndarray, np.ndarray]:
-    """Read ratio and light signal from data_loader_saved.h5 format."""
-    table = f["data_loader/dataframes/ratio/ori_dataframe/table"][:]
+def load_h5_data_loader(f, signal_source: str = DEFAULT_SIGNAL_SOURCE) -> Tuple[np.ndarray, np.ndarray]:
+    """Read neural activity and light signal from data_loader_saved.h5 format."""
+    signal_source = normalize_signal_source(signal_source)
+    table_key = f"data_loader/dataframes/{signal_source}/ori_dataframe/table"
+    if table_key not in f:
+        raise KeyError(f"Missing data_loader signal table: {table_key}")
+    table = f[table_key][:]
 
     time_col = table["time"]
     id_col = table["id"]
@@ -399,12 +442,12 @@ def load_h5_data_loader(f) -> Tuple[np.ndarray, np.ndarray]:
     unique_ids = np.unique(ids)
     n_neurons = int(unique_ids.shape[0])
     if n_neurons <= 0:
-        raise ValueError("No valid neuron ids found in data_loader ratio table.")
+        raise ValueError(f"No valid neuron ids found in data_loader {signal_source} table.")
 
     # Map arbitrary neuron ids to contiguous feature columns [0..n_neurons-1].
     id_to_col = {int(neuron_id): col for col, neuron_id in enumerate(unique_ids.tolist())}
 
-    ratio = np.full((T, n_neurons), np.nan, dtype=np.float32)
+    signal = np.full((T, n_neurons), np.nan, dtype=np.float32)
     skipped_time_rows = 0
     for i in range(len(signals)):
         time_key = times[i]
@@ -413,7 +456,7 @@ def load_h5_data_loader(f) -> Tuple[np.ndarray, np.ndarray]:
             continue
         t_idx = int(time_to_idx[time_key])
         neuron_col = id_to_col[int(ids[i])]
-        ratio[t_idx, neuron_col] = signals[i]
+        signal[t_idx, neuron_col] = signals[i]
 
     light_intervals = f["data_loader/highlight_data/light_on_interval_in_volume"][:]
     e = np.zeros(T, dtype=np.float32)
@@ -421,14 +464,14 @@ def load_h5_data_loader(f) -> Tuple[np.ndarray, np.ndarray]:
         mask = (unique_times >= s) & (unique_times <= e_end)
         e[mask] = 1.0
 
-    ratio_nan = int(np.isnan(ratio).sum())
+    signal_nan = int(np.isnan(signal).sum())
     dropped_rows = int(signal_valid_mask.sum()) - int(len(signals))
     id_min = int(unique_ids.min())
     id_max = int(unique_ids.max())
     print(
-        f"[load_h5_data_loader] ratio shape: {ratio.shape}, e sum: {int(e.sum())}, "
-        f"ratio_nan: {ratio_nan} ({ratio_nan / ratio.size:.2%}), "
+        f"[load_h5_data_loader] source={signal_source}, signal shape: {signal.shape}, e sum: {int(e.sum())}, "
+        f"signal_nan: {signal_nan} ({signal_nan / signal.size:.2%}), "
         f"neuron_ids: n={n_neurons}, min={id_min}, max={id_max}, "
         f"dropped_rows={dropped_rows}, skipped_time_rows={skipped_time_rows}"
     )
-    return ratio, e
+    return signal, e
