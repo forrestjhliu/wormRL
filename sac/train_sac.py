@@ -19,13 +19,13 @@ except ImportError:
     from sac_agent import FastReplay, VectorizedSACEnsemble
 
 try:
-    from utils.filter import OnlineMedianSGDenoiser
+    from utils.filter import batch_denoise_median_sg
 except ImportError:
     # 直接运行时，将项目根目录加入 sys.path
     _project_root = str(Path(__file__).resolve().parents[1])
     if _project_root not in sys.path:
         sys.path.insert(0, _project_root)
-    from utils.filter import OnlineMedianSGDenoiser
+    from utils.filter import batch_denoise_median_sg
 
 
 def print_cuda_debug_info() -> None:
@@ -300,32 +300,17 @@ def train_sac_from_arrays(
             json.dump(asdict(cfg), f, ensure_ascii=False, indent=2)
 
     set_seed(cfg.seed)
-    ratio, e = load_h5(cfg.h5_path, signal_source=cfg.signal_source)
 
     # ---- 可选：对每个神经元的信号做 Median+SG 去噪 ----
     if cfg.denoise_enabled:
-        print(f"[denoise] applying OnlineMedianSGDenoiser (median_kernel={cfg.denoise_median_kernel}, "
+        print(f"[denoise] applying batch_denoise_median_sg (median_kernel={cfg.denoise_median_kernel}, "
               f"savgol_window={cfg.denoise_savgol_window}, polyorder={cfg.denoise_savgol_polyorder})")
-        # 先做 column-mean 填补 NaN（与 build_states 中的逻辑一致）
-        denoise_input = ratio.copy()
-        nan_mask = ~np.isfinite(denoise_input)
-        if nan_mask.any():
-            col_mean = np.nanmean(denoise_input, axis=0)
-            col_mean = np.where(np.isfinite(col_mean), col_mean, 0.0).astype(np.float32)
-            rows, cols = np.where(nan_mask)
-            denoise_input[rows, cols] = col_mean[cols]
-            denoise_input = np.nan_to_num(denoise_input, nan=0.0, posinf=0.0, neginf=0.0)
-
-        denoiser = OnlineMedianSGDenoiser(
+        ratio = batch_denoise_median_sg(
+            ratio,
             median_kernel=cfg.denoise_median_kernel,
             savgol_window=cfg.denoise_savgol_window,
             savgol_polyorder=cfg.denoise_savgol_polyorder,
         )
-        ratio_denoised = np.empty_like(denoise_input)
-        for col in range(denoise_input.shape[1]):
-            denoiser.reset()
-            ratio_denoised[:, col] = denoiser.update(denoise_input[:, col])
-        ratio = ratio_denoised
         print(f"[denoise] done, ratio shape={ratio.shape}")
 
     states, pca = build_states(ratio, pca_dim=cfg.pca_dim, stack_frames=cfg.stack_frames)

@@ -10,8 +10,6 @@ from typing import Any, Deque, Dict, List, Optional, Sequence, Tuple
 import h5py
 import numpy as np
 import torch
-from scipy.ndimage import median_filter as nd_median_filter
-from scipy.signal import savgol_filter
 
 try:
     from . import h5_to_zmq
@@ -19,12 +17,14 @@ try:
     from .data_utils import project_states_with_pca
     from .sac_agent import DiscreteSACAgent
     from .train_sac import resolve_device, train_sac_from_arrays
+    from utils.filter import batch_denoise_median_sg
 except ImportError:
     import h5_to_zmq
     from config import DEFAULT_SIGNAL_SOURCE, SIGNAL_SOURCE_CHOICES, TARGET_MODE_CHOICES, TrainConfig
     from data_utils import project_states_with_pca
     from sac_agent import DiscreteSACAgent
     from train_sac import resolve_device, train_sac_from_arrays
+    from utils.filter import batch_denoise_median_sg
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -50,7 +50,7 @@ def parse_args() -> argparse.Namespace:
         "--h5-path",
         type=Path,
         default=Path(
-            "data/Raw_Data/20260316_immobile_OptoAct_AWCON/"
+            "data/Raw_Data/"
             "20260316_immobile_OptoAct_AWCON/w4/data_loader_saved.h5"
         ),
         help="H5 used to generate virtual ZMQ messages for train-zmq-split mode.",
@@ -73,7 +73,7 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help=(
             "Exactly 3 comma-separated sources for generated fluorescence channels. "
-            "If omitted, use <signal-source>,zero,zero."
+            "Order is [red, green, ratio]. Default: red,green,ratio."
         ),
     )
     parser.add_argument(
@@ -402,7 +402,7 @@ class OnlineFeatureProjector:
         return filled
 
     def _batch_denoise(self, feature: np.ndarray) -> np.ndarray:
-        """滚动缓冲区 + 批量 scipy 滤波（Median → SG），避免逐个神经元的 Python 对象开销。"""
+        """滚动缓冲区 + 共享 batch_denoise_median_sg 批处理降噪。"""
         self._denoise_buffer.append(feature.copy())
         if len(self._denoise_buffer) > self._denoise_max_len * 2:
             self._denoise_buffer = self._denoise_buffer[-self._denoise_max_len:]
@@ -412,19 +412,13 @@ class OnlineFeatureProjector:
             return feature
 
         raw = np.stack(self._denoise_buffer, axis=0)  # [T, F]
-
-        # Median 滤波：沿时间轴独立处理每列神经元
-        med = nd_median_filter(raw, size=(self._denoise_k, 1), mode="nearest")
-
-        # Savitzky-Golay 滤波：沿时间轴
-        sg_win = min(self._denoise_sg, raw.shape[0])
-        if sg_win % 2 == 0:
-            sg_win -= 1
-        sg_win = max(3, sg_win)
-        poly = min(self._denoise_poly, max(1, sg_win - 2))
-        result = savgol_filter(med, window_length=sg_win, polyorder=poly, mode="interp", axis=0)
-
-        return result[-1].astype(np.float32)
+        denoised = batch_denoise_median_sg(
+            raw,
+            median_kernel=self._denoise_k,
+            savgol_window=self._denoise_sg,
+            savgol_polyorder=self._denoise_poly,
+        )
+        return denoised[-1].astype(np.float32)
 
     def frame_to_state(self, message: dict) -> Tuple[Optional[np.ndarray], Dict[str, float]]:
         fluorescence = np.asarray(message.get("fluorescence"))
@@ -576,14 +570,13 @@ def generate_messages_from_h5(
     limit_frames: int,
 ) -> Tuple[List[dict], Dict[str, Any]]:
     """Generate virtual ZMQ messages through sac.h5_to_zmq, keeping them in memory."""
-    output_sources = output_channel_sources or f"{signal_source},zero,zero"
+    output_sources = output_channel_sources or "red,green,ratio"
     src0, src1, src2 = h5_to_zmq.parse_output_sources(output_sources)
 
     with h5py.File(h5_path, "r") as h5f:
         unique_ids, unique_times = h5_to_zmq.extract_ids_and_times(h5f, signal_source=signal_source)
-        needed_sources = sorted(set(source for source in (src0, src1, src2) if source != "zero"))
         source_matrix: Dict[str, np.ndarray] = {}
-        for source in needed_sources:
+        for source in (src0, src1, src2):
             source_matrix[source] = h5_to_zmq.load_channel_matrix(
                 h5f=h5f,
                 channel_name=source,
@@ -599,10 +592,7 @@ def generate_messages_from_h5(
     n = int(unique_ids.shape[0])
     output_channels = np.zeros((t, n, 3), dtype=np.float32)
     for channel_idx, source in enumerate((src0, src1, src2)):
-        if source == "zero":
-            output_channels[:, :, channel_idx] = 0.0
-        else:
-            output_channels[:, :, channel_idx] = source_matrix[source]
+        output_channels[:, :, channel_idx] = source_matrix[source]
 
     messages = h5_to_zmq.build_messages(
         unique_ids=unique_ids,
@@ -826,6 +816,19 @@ def run_train_zmq_split(args: argparse.Namespace) -> None:
     light, light_intervals = load_light_labels_for_frame_times(h5_path, frame_times)
     features, neuron_ids, coverage = messages_to_feature_matrix(messages, channel_index=int(args.channel_index))
 
+    # ---- 对全特征矩阵（训练+测试）做统一的 Median+SG 降噪 ----
+    if args.denoise_enabled:
+        print(f"[denoise] applying batch_denoise_median_sg on full features ({features.shape}) "
+              f"median_kernel={args.denoise_median_kernel}, "
+              f"savgol_window={args.denoise_savgol_window}")
+        features = batch_denoise_median_sg(
+            features,
+            median_kernel=args.denoise_median_kernel,
+            savgol_window=args.denoise_savgol_window,
+            savgol_polyorder=args.denoise_savgol_polyorder,
+        )
+        print(f"[denoise] done")
+
     total_frames = len(messages)
     split_idx = int(np.floor(total_frames * float(args.split_ratio)))
     min_train_end = int(args.stack_frames) + 5
@@ -861,6 +864,7 @@ def run_train_zmq_split(args: argparse.Namespace) -> None:
         target_mode=str(args.target_mode),
         target_index=args.target_index,
         target_file=args.target_file,
+        denoise_enabled=False,
     )
     train_result = train_sac_from_arrays(features[:split_idx], light[:split_idx], train_cfg)
     ensemble = train_result["ensemble"]

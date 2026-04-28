@@ -362,6 +362,69 @@ def denoise_signal_median_savgol(
 	return denoised
 
 
+def batch_denoise_median_sg(
+    features: np.ndarray,
+    median_kernel: int = 7,
+    savgol_window: int = 11,
+    savgol_polyorder: int = 3,
+) -> np.ndarray:
+    """
+    对 2D [T, F] 数组进行批处理降噪：Median + Savitzky-Golay 沿时间轴 (axis=0)。
+
+    - NaN 自动做 column-mean 填补
+    - 窗口大小自适应（当 T 小于窗口时自动缩小）
+    - 与逐神经元 OnlineMedianSGDenoiser 结果等价，但利用 scipy 向量化加速
+
+    参数
+    ----------
+    features : np.ndarray
+        形状 [T, F]，T 为时间帧数，F 为特征/神经元数。
+    median_kernel : int
+        Median 滤波核大小（沿时间轴），自动调整为奇数。
+    savgol_window : int
+        Savitzky-Golay 窗口长度（沿时间轴），自动调整为奇数。
+    savgol_polyorder : int
+        Savitzky-Golay 多项式阶数。
+
+    返回
+    -------
+    np.ndarray
+        降噪后的数组，形状与输入相同 [T, F]。
+    """
+    features = np.asarray(features, dtype=np.float32)
+    if features.ndim != 2:
+        raise ValueError(f"batch_denoise_median_sg 需要 2D 输入 [T, F]，得到 shape={features.shape}")
+
+    x = features.copy()
+    T = x.shape[0]
+
+    # ---- NaN 填补（column-mean）----
+    nan_mask = ~np.isfinite(x)
+    if nan_mask.any():
+        col_mean = np.nanmean(x, axis=0)
+        col_mean = np.where(np.isfinite(col_mean), col_mean, 0.0).astype(np.float32)
+        rows, cols = np.where(nan_mask)
+        x[rows, cols] = col_mean[cols]
+        x = np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
+
+    # ---- Median 滤波（沿时间轴，不跨神经元）----
+    med_k = max(1, median_kernel)
+    med_k = med_k if med_k % 2 == 1 else med_k + 1
+    med_k = min(med_k, T)
+    if med_k >= 3:
+        x = nd_median_filter(x, size=(med_k, 1), mode="nearest")
+
+    # ---- Savitzky-Golay 滤波（沿时间轴）----
+    sg_w = max(3, savgol_window)
+    sg_w = sg_w if sg_w % 2 == 1 else sg_w + 1
+    sg_w = min(sg_w, T)
+    poly = min(savgol_polyorder, max(1, sg_w - 2))
+    if sg_w >= 3:
+        x = savgol_filter(x, window_length=sg_w, polyorder=poly, mode="interp", axis=0)
+
+    return x.astype(np.float32)
+
+
 class OnlineMedianSGDenoiser:
 	def __init__(
 		self,

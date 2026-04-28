@@ -3,7 +3,8 @@
     "allow": [
       "Bash(Get-ChildItem -Recurse -File d:\\\\code\\\\wenlab\\\\WormIR)",
       "Bash(Select-Object FullName)",
-      "Bash(Format-Table -AutoSize)"
+      "Bash(Format-Table -AutoSize)",
+      "Bash(pixi run *)"
     ]
   }
 }
