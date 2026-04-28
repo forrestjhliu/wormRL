@@ -3,6 +3,8 @@
 data/
 outputs/
 
+rl_analysis_outputs/
+NOTES&TODOS.md
 
 *.DS_Store
 no_git/*
