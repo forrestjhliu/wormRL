@@ -27,7 +27,7 @@ class TrainConfig:
     Edit defaults here to try different training hyperparameters.
     """
 
-    h5_path: str = os.path.join("data", "Raw_Data", "20260311", "data_loader_saved.h5")
+    h5_path: str = r"data\Raw_Data\20260316_immobile_OptoAct_AWCON\w4\data_loader_saved.h5"
     signal_source: str = DEFAULT_SIGNAL_SOURCE
     out_dir: str = os.path.join("outputs", "runs_discrete_sac")
     device: str = "auto"
@@ -67,6 +67,11 @@ class TrainConfig:
     target_mode: str = "mean_last"
     target_index: Optional[int] = None
     target_file: Optional[str] = None
+
+    denoise_enabled: bool = True
+    denoise_median_kernel: int = 7
+    denoise_savgol_window: int = 11
+    denoise_savgol_polyorder: int = 3
 
 
 def add_train_args(ap: argparse.ArgumentParser, defaults: Optional[TrainConfig] = None) -> None:
@@ -115,6 +120,11 @@ def add_train_args(ap: argparse.ArgumentParser, defaults: Optional[TrainConfig] 
     ap.add_argument("--target_mode", type=str, default=cfg.target_mode, choices=TARGET_MODE_CHOICES)
     ap.add_argument("--target_index", type=int, default=cfg.target_index)
     ap.add_argument("--target_file", type=str, default=cfg.target_file)
+
+    ap.add_argument("--denoise_enabled", action=argparse.BooleanOptionalAction, default=cfg.denoise_enabled)
+    ap.add_argument("--denoise_median_kernel", type=int, default=cfg.denoise_median_kernel)
+    ap.add_argument("--denoise_savgol_window", type=int, default=cfg.denoise_savgol_window)
+    ap.add_argument("--denoise_savgol_polyorder", type=int, default=cfg.denoise_savgol_polyorder)
 
 
 def train_config_from_args(args: argparse.Namespace) -> TrainConfig:

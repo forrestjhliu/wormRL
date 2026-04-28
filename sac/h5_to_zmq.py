@@ -1,4 +1,3 @@
-import argparse
 import pickle
 import time
 from pathlib import Path
@@ -8,9 +7,9 @@ import h5py
 import numpy as np
 
 try:
-    from .config import DEFAULT_SIGNAL_SOURCE, SIGNAL_SOURCE_CHOICES
+    from .config import DEFAULT_SIGNAL_SOURCE
 except ImportError:
-    from config import DEFAULT_SIGNAL_SOURCE, SIGNAL_SOURCE_CHOICES
+    from config import DEFAULT_SIGNAL_SOURCE
 
 try:
     import zmq
@@ -19,73 +18,8 @@ except Exception:
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-VALID_SOURCES = SIGNAL_SOURCE_CHOICES + ("zero",)
+VALID_SOURCES = ('red', 'green', 'ratio')
 
-
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description=(
-            "Generate virtual ZMQ frame messages from offline data_loader_saved.h5 "
-            "for same-worm replay testing."
-        )
-    )
-    parser.add_argument(
-        "--h5-path",
-        type=Path,
-        default=Path("data/Raw Data/20260311/data_loader_saved.h5"),
-        help="Offline data_loader_saved.h5 path (same worm as training).",
-    )
-    parser.add_argument(
-        "--output-pkl",
-        type=Path,
-        default=Path("outputs/virtual_zmq_messages_same_worm.pkl"),
-        help="Output pickle stream file (one dict per pickle.dump).",
-    )
-    parser.add_argument(
-        "--signal-field",
-        type=str,
-        default="all_raw_signals",
-        help="Signal field in table, e.g. all_raw_signals / post_processed_signal.",
-    )
-    parser.add_argument(
-        "--signal-source",
-        "--signal_source",
-        dest="signal_source",
-        choices=SIGNAL_SOURCE_CHOICES,
-        default=DEFAULT_SIGNAL_SOURCE,
-        help="Canonical signal source for neuron ids/times and the default output channel.",
-    )
-    parser.add_argument(
-        "--output-channel-sources",
-        type=str,
-        default=None,
-        help=(
-            "Exactly 3 comma-separated sources for output fluorescence channels. "
-            f"Each source in {VALID_SOURCES}. If omitted, use <signal-source>,zero,zero."
-        ),
-    )
-    parser.add_argument(
-        "--fill-missing",
-        choices=["nan", "zero", "ffill"],
-        default="nan",
-        help="How to handle missing neuron values after pivot.",
-    )
-    parser.add_argument(
-        "--limit-frames",
-        type=int,
-        default=0,
-        help="If > 0, only output first N frames.",
-    )
-    parser.add_argument(
-        "--publish",
-        action="store_true",
-        help="Publish generated messages to ZMQ PUB in addition to saving pkl.",
-    )
-    parser.add_argument("--bind-host", type=str, default="127.0.0.1", help="PUB bind host.")
-    parser.add_argument("--bind-port", type=int, default=33091, help="PUB bind port.")
-    parser.add_argument("--interval-ms", type=float, default=33.3, help="Publish interval in ms.")
-    parser.add_argument("--loop", action="store_true", help="Loop publish forever.")
-    return parser.parse_args()
 
 
 def resolve_input_path(path: Path, label: str) -> Path:
@@ -272,51 +206,94 @@ def publish_messages(messages: Sequence[dict], host: str, port: int, interval_ms
         socket.close(linger=0)
 
 
-def main() -> None:
-    args = parse_args()
-    h5_path = resolve_input_path(args.h5_path, "h5")
-    output_pkl = resolve_output_path(args.output_pkl)
-    output_sources = args.output_channel_sources or f"{args.signal_source},zero,zero"
-    src0, src1, src2 = parse_output_sources(output_sources)
+def generate_virtual_zmq(
+    h5_path: str = r"data\Raw_Data\20260316_immobile_OptoAct_AWCON\w4\data_loader_saved.h5",
+    output_pkl: str = "outputs/virtual_zmq_messages_same_worm.pkl",
+    signal_source: str = DEFAULT_SIGNAL_SOURCE,
+    output_channel_sources: str = "red,green,ratio",
+    signal_field: str = "all_raw_signals",
+    fill_missing: str = "nan",
+    limit_frames: int = 0,
+    publish: bool = False,
+    bind_host: str = "127.0.0.1",
+    bind_port: int = 33091,
+    interval_ms: float = 33.3,
+    loop: bool = False,
+) -> List[dict]:
+    """
+    从离线 H5 数据生成虚拟 ZMQ 消息，保存为 pickle 文件并可选择发布到 ZMQ PUB。
 
-    print(f"[GEN] h5={h5_path}")
-    print(f"[GEN] output_pkl={output_pkl}")
-    print(f"[GEN] signal_source={args.signal_source}")
+    参数
+    ----------
+    h5_path : str
+        离线 data_loader_saved.h5 路径。
+    output_pkl : str
+        输出 pickle 文件路径。
+    signal_source : str
+        规范信号源 (red/green/ratio)，用于确定神经元 ID 和时间基准。
+    output_channel_sources : str
+        三个逗号分隔的输出通道来源，顺序为 [red, green, ratio]，如 "red,green,ratio"。
+    signal_field : str
+        H5 表中使用的信号字段名 (all_raw_signals / post_processed_signal)。
+    fill_missing : str
+        缺失值处理策略 (nan/zero/ffill)。
+    limit_frames : int
+        限制输出帧数，0=全部。
+    publish : bool
+        是否同时发布到 ZMQ PUB 端口。
+    bind_host : str
+        ZMQ PUB 绑定地址。
+    bind_port : int
+        ZMQ PUB 绑定端口。
+    interval_ms : float
+        ZMQ 发布间隔 (ms)。
+    loop : bool
+        是否循环发布。
+
+    返回
+    -------
+    List[dict]
+        生成的消息字典列表。
+    """
+    h5_path_resolved = resolve_input_path(Path(h5_path), "h5")
+    output_pkl_resolved = resolve_output_path(Path(output_pkl))
+    src0, src1, src2 = parse_output_sources(output_channel_sources)
+
+    print(f"[GEN] h5={h5_path_resolved}")
+    print(f"[GEN] output_pkl={output_pkl_resolved}")
+    print(f"[GEN] signal_source={signal_source}")
     print(f"[GEN] output_channel_sources=({src0}, {src1}, {src2})")
-    print(f"[GEN] signal_field={args.signal_field}, fill_missing={args.fill_missing}")
+    print(f"[GEN] signal_field={signal_field}, fill_missing={fill_missing}")
 
-    with h5py.File(h5_path, "r") as h5f:
-        unique_ids, unique_times = extract_ids_and_times(h5f, signal_source=args.signal_source)
-        needed_sources = sorted(set([s for s in (src0, src1, src2) if s != "zero"]))
+    with h5py.File(h5_path_resolved, "r") as h5f:
+        unique_ids, unique_times = extract_ids_and_times(h5f, signal_source=signal_source)
+        needed_sources = sorted(set([src0, src1, src2]))
         source_matrix: Dict[str, np.ndarray] = {}
         for source in needed_sources:
             source_matrix[source] = load_channel_matrix(
                 h5f=h5f,
                 channel_name=source,
-                signal_field=args.signal_field,
+                signal_field=signal_field,
                 unique_ids=unique_ids,
                 unique_times=unique_times,
             )
 
     for key in list(source_matrix.keys()):
-        source_matrix[key] = apply_fill_policy(source_matrix[key], args.fill_missing)
+        source_matrix[key] = apply_fill_policy(source_matrix[key], fill_missing)
 
     t = unique_times.shape[0]
     n = unique_ids.shape[0]
     out = np.zeros((t, n, 3), dtype=np.float32)
     for ch_idx, source in enumerate((src0, src1, src2)):
-        if source == "zero":
-            out[:, :, ch_idx] = 0.0
-        else:
-            out[:, :, ch_idx] = source_matrix[source]
+        out[:, :, ch_idx] = source_matrix[source]
 
     messages = build_messages(
         unique_ids=unique_ids,
         unique_times=unique_times,
         output_channels=out,
-        limit_frames=int(args.limit_frames),
+        limit_frames=int(limit_frames),
     )
-    save_pickle_stream(messages, output_pkl)
+    save_pickle_stream(messages, output_pkl_resolved)
 
     print(
         f"[GEN] generated messages={len(messages)}, neurons={n}, "
@@ -324,16 +301,16 @@ def main() -> None:
     )
     print("[GEN] message schema: volume_name, frame_index, frame_time, neuron_pred_ids, fluorescence[N,3]")
 
-    if args.publish:
+    if publish:
         publish_messages(
             messages=messages,
-            host=args.bind_host,
-            port=int(args.bind_port),
-            interval_ms=float(args.interval_ms),
-            loop=bool(args.loop),
+            host=bind_host,
+            port=int(bind_port),
+            interval_ms=float(interval_ms),
+            loop=bool(loop),
         )
 
+    return messages
 
 if __name__ == "__main__":
-    main()
-
+    generate_virtual_zmq(publish=False)

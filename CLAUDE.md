@@ -19,7 +19,7 @@ python -m sac.naive_policy_baseline --h5_path "data/Raw_Data/20260311/data_loade
 python -m sac.mainline_replay --input-pkl "data/example_data/zmq_messages.pkl" --run-dir "outputs/runs_discrete_sac"
 
 # Generate virtual ZMQ frames from H5 data (for testing)
-python -m sac.generate_virtual_zmq_from_h5 --h5-path "data/Raw_Data/20260311/data_loader_saved.h5"
+python -c "from sac.generate_virtual_zmq_from_h5 import generate_virtual_zmq; generate_virtual_zmq(limit_frames=100)"
 
 # PCA visualization
 python -m scripts.pca_neuron5_visualization --h5-path "data/Raw_Data/20260311/data_loader_saved.h5"

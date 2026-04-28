@@ -10,6 +10,8 @@ from typing import Any, Deque, Dict, List, Optional, Sequence, Tuple
 import h5py
 import numpy as np
 import torch
+from scipy.ndimage import median_filter as nd_median_filter
+from scipy.signal import savgol_filter
 
 try:
     from . import h5_to_zmq
@@ -101,8 +103,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--input-pkl",
         type=Path,
-        default=Path("data/example_data/zmq_messages.pkl"),
-        help="Path to replay message pickle file in checkpoint-replay mode.",
+        default=Path(r"outputs\virtual_zmq_messages_same_worm.pkl"),
+        help="Path to replay message pickle file.",
     )
     parser.add_argument(
         "--run-dir",
@@ -113,7 +115,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--train-h5-path",
         type=Path,
-        default=Path("data/Raw_Data/20260311/data_loader_saved.h5"),
+        default=Path(r"data\Raw_Data\20260316_immobile_OptoAct_AWCON\w4\data_loader_saved.h5"),
         help="Training h5 used to derive offline neuron-id order.",
     )
     parser.add_argument(
@@ -208,6 +210,35 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--target-index", type=int, default=train_defaults.target_index)
     parser.add_argument("--target-file", type=str, default=train_defaults.target_file)
+    parser.add_argument(
+        "--denoise-enabled",
+        "--denoise_enabled",
+        dest="denoise_enabled",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Apply OnlineMedianSGDenoiser per neuron before PCA.",
+    )
+    parser.add_argument(
+        "--denoise-median-kernel",
+        type=int,
+        default=7,
+        dest="denoise_median_kernel",
+        help="Median filter kernel size for denoising.",
+    )
+    parser.add_argument(
+        "--denoise-savgol-window",
+        type=int,
+        default=11,
+        dest="denoise_savgol_window",
+        help="Savitzky-Golay window length for denoising.",
+    )
+    parser.add_argument(
+        "--denoise-savgol-polyorder",
+        type=int,
+        default=3,
+        dest="denoise_savgol_polyorder",
+        help="Savitzky-Golay polynomial order for denoising.",
+    )
     return parser.parse_args()
 
 
@@ -313,6 +344,10 @@ class OnlineFeatureProjector:
         stack_frames: int,
         channel_index: int = 0,
         fill_policy: str = "carry",
+        denoise_enabled: bool = True,
+        denoise_median_kernel: int = 7,
+        denoise_savgol_window: int = 11,
+        denoise_savgol_polyorder: int = 3,
     ) -> None:
         self.offline_neuron_ids = np.asarray(offline_neuron_ids, dtype=np.int64).reshape(-1)
         self.id_to_col = {int(neuron_id): idx for idx, neuron_id in enumerate(self.offline_neuron_ids.tolist())}
@@ -338,6 +373,18 @@ class OnlineFeatureProjector:
         self.last_feature = self.pca_mean.copy()
         self.z_history: Deque[np.ndarray] = deque(maxlen=self.stack_frames)
 
+        # 在线降噪：滚动缓冲区 + 批量 numpy/scipy 滤波（避免逐个创建对象）
+        self.denoise_enabled = bool(denoise_enabled)
+        if self.denoise_enabled:
+            self._denoise_k = int(denoise_median_kernel)
+            self._denoise_sg = int(denoise_savgol_window)
+            self._denoise_poly = int(denoise_savgol_polyorder)
+            # 只保留最近帧，避免缓冲区无限增长
+            self._denoise_max_len = max(self._denoise_sg, self._denoise_k) + 20
+            self._denoise_buffer: List[np.ndarray] = []
+        else:
+            self._denoise_buffer = None
+
     def _fill_missing(self, values: np.ndarray) -> np.ndarray:
         filled = values.copy()
         missing = ~np.isfinite(filled)
@@ -353,6 +400,31 @@ class OnlineFeatureProjector:
             replace[~np.isfinite(replace)] = self.pca_mean[~np.isfinite(replace)]
             filled[missing] = replace[missing]
         return filled
+
+    def _batch_denoise(self, feature: np.ndarray) -> np.ndarray:
+        """滚动缓冲区 + 批量 scipy 滤波（Median → SG），避免逐个神经元的 Python 对象开销。"""
+        self._denoise_buffer.append(feature.copy())
+        if len(self._denoise_buffer) > self._denoise_max_len * 2:
+            self._denoise_buffer = self._denoise_buffer[-self._denoise_max_len:]
+
+        n = len(self._denoise_buffer)
+        if n < 3:
+            return feature
+
+        raw = np.stack(self._denoise_buffer, axis=0)  # [T, F]
+
+        # Median 滤波：沿时间轴独立处理每列神经元
+        med = nd_median_filter(raw, size=(self._denoise_k, 1), mode="nearest")
+
+        # Savitzky-Golay 滤波：沿时间轴
+        sg_win = min(self._denoise_sg, raw.shape[0])
+        if sg_win % 2 == 0:
+            sg_win -= 1
+        sg_win = max(3, sg_win)
+        poly = min(self._denoise_poly, max(1, sg_win - 2))
+        result = savgol_filter(med, window_length=sg_win, polyorder=poly, mode="interp", axis=0)
+
+        return result[-1].astype(np.float32)
 
     def frame_to_state(self, message: dict) -> Tuple[Optional[np.ndarray], Dict[str, float]]:
         fluorescence = np.asarray(message.get("fluorescence"))
@@ -384,6 +456,10 @@ class OnlineFeatureProjector:
 
         feature = self._fill_missing(feature)
         self.last_feature = feature
+
+        # 批量降噪：收集历史帧，统一做 numpy/scipy 滤波
+        if self.denoise_enabled:
+            feature = self._batch_denoise(feature)
 
         z = np.matmul(feature - self.pca_mean, self.pca_components.T).astype(np.float32)
         self.z_history.append(z)
@@ -903,6 +979,10 @@ def run_checkpoint_replay(args: argparse.Namespace) -> None:
         stack_frames=int(agent_meta["stack_frames"]),
         channel_index=args.channel_index,
         fill_policy=args.fill_policy,
+        denoise_enabled=args.denoise_enabled,
+        denoise_median_kernel=args.denoise_median_kernel,
+        denoise_savgol_window=args.denoise_savgol_window,
+        denoise_savgol_polyorder=args.denoise_savgol_polyorder,
     )
 
     rows: List[Dict[str, Any]] = []
