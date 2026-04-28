@@ -12,33 +12,103 @@ import numpy as np
 import torch
 
 try:
-    from .config import DEFAULT_SIGNAL_SOURCE, SIGNAL_SOURCE_CHOICES
+    from . import h5_to_zmq
+    from .config import DEFAULT_SIGNAL_SOURCE, SIGNAL_SOURCE_CHOICES, TARGET_MODE_CHOICES, TrainConfig
+    from .data_utils import project_states_with_pca
     from .sac_agent import DiscreteSACAgent
+    from .train_sac import resolve_device, train_sac_from_arrays
 except ImportError:
-    from config import DEFAULT_SIGNAL_SOURCE, SIGNAL_SOURCE_CHOICES
+    import h5_to_zmq
+    from config import DEFAULT_SIGNAL_SOURCE, SIGNAL_SOURCE_CHOICES, TARGET_MODE_CHOICES, TrainConfig
+    from data_utils import project_states_with_pca
     from sac_agent import DiscreteSACAgent
+    from train_sac import resolve_device, train_sac_from_arrays
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 def parse_args() -> argparse.Namespace:
+    train_defaults = TrainConfig()
     parser = argparse.ArgumentParser(
         description=(
-            "Replay offline-captured ZMQ messages and run ensemble SAC policy "
-            "to produce light on/off action sequence."
+            "Generate/replay ZMQ messages, train SAC on an early time split, "
+            "and produce light on/off decisions."
         )
+    )
+    parser.add_argument(
+        "--mode",
+        choices=["train-zmq-split", "checkpoint-replay"],
+        default="train-zmq-split",
+        help=(
+            "train-zmq-split: generate ZMQ messages from H5, train on the first split, "
+            "predict on the rest. checkpoint-replay: old behavior, load checkpoints and replay input-pkl."
+        ),
+    )
+    parser.add_argument(
+        "--h5-path",
+        type=Path,
+        default=Path(
+            "data/Raw_Data/20260316_immobile_OptoAct_AWCON/"
+            "20260316_immobile_OptoAct_AWCON/w4/data_loader_saved.h5"
+        ),
+        help="H5 used to generate virtual ZMQ messages for train-zmq-split mode.",
+    )
+    parser.add_argument(
+        "--output-zmq-pkl",
+        type=Path,
+        default=Path("outputs/mainline_replay_w4_zmq_split/virtual_zmq_messages.pkl"),
+        help="Where to save the generated ZMQ pickle stream in train-zmq-split mode.",
+    )
+    parser.add_argument(
+        "--signal-field",
+        type=str,
+        default="all_raw_signals",
+        help="Signal field in the data_loader table used by h5_to_zmq.",
+    )
+    parser.add_argument(
+        "--output-channel-sources",
+        type=str,
+        default=None,
+        help=(
+            "Exactly 3 comma-separated sources for generated fluorescence channels. "
+            "If omitted, use <signal-source>,zero,zero."
+        ),
+    )
+    parser.add_argument(
+        "--h5-fill-missing",
+        choices=["nan", "zero", "ffill"],
+        default="nan",
+        help="Missing-value policy used while generating ZMQ messages from H5.",
+    )
+    parser.add_argument(
+        "--limit-frames",
+        type=int,
+        default=0,
+        help="If > 0, generate and use only the first N ZMQ messages.",
+    )
+    parser.add_argument(
+        "--split-ratio",
+        type=float,
+        default=0.70,
+        help="Fraction of early ZMQ messages used for training in train-zmq-split mode.",
+    )
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=Path("outputs/mainline_replay_w4_zmq_split"),
+        help="Output directory for train-zmq-split artifacts.",
     )
     parser.add_argument(
         "--input-pkl",
         type=Path,
-        default=Path("data\example_data\zmq_messages.pkl"),
-        help="Path to replay message pickle file.",
+        default=Path("data/example_data/zmq_messages.pkl"),
+        help="Path to replay message pickle file in checkpoint-replay mode.",
     )
     parser.add_argument(
         "--run-dir",
         type=Path,
         default=Path("outputs/runs_discrete_sac"),
-        help="Directory containing config.json, PCA artifacts and checkpoints.",
+        help="Directory containing config.json, PCA artifacts and checkpoints in checkpoint-replay mode.",
     )
     parser.add_argument(
         "--train-h5-path",
@@ -49,13 +119,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--output-csv",
         type=Path,
-        default=Path("outputs/replay_ensemble_actions.csv"),
-        help="Output CSV for per-frame action sequence.",
+        default=Path("outputs/mainline_replay_w4_zmq_split/test_light_predictions.csv"),
+        help="Output CSV for per-frame action sequence or train/test predictions.",
     )
     parser.add_argument(
         "--output-summary-json",
         type=Path,
-        default=Path("outputs/replay_ensemble_actions_summary.json"),
+        default=Path("outputs/mainline_replay_w4_zmq_split/summary.json"),
         help="Output summary JSON.",
     )
     parser.add_argument(
@@ -70,7 +140,10 @@ def parse_args() -> argparse.Namespace:
         dest="signal_source",
         choices=SIGNAL_SOURCE_CHOICES,
         default=None,
-        help="Training signal source for offline neuron-id order. If omitted, read run_dir/config.json, fallback config default.",
+        help=(
+            "Signal source for ZMQ generation/training. In checkpoint-replay mode, "
+            "if omitted, read run_dir/config.json, fallback config default."
+        ),
     )
     parser.add_argument(
         "--action-threshold",
@@ -99,17 +172,43 @@ def parse_args() -> argparse.Namespace:
         default="auto",
         help="Device for inference: auto/cpu/cuda:0",
     )
+    parser.add_argument("--seed", type=int, default=train_defaults.seed, help="Random seed for train-zmq-split mode.")
+    parser.add_argument("--pca-dim", type=int, default=train_defaults.pca_dim, help="PCA dimension for ZMQ states.")
+    parser.add_argument(
+        "--stack-frames",
+        type=int,
+        default=train_defaults.stack_frames,
+        help="Number of PCA frames stacked into each SAC state.",
+    )
+    parser.add_argument("--updates", type=int, default=train_defaults.updates, help="SAC update steps.")
+    parser.add_argument("--batch-size", type=int, default=train_defaults.batch_size, help="SAC batch size.")
+    parser.add_argument("--warmup-samples", type=int, default=train_defaults.warmup_samples)
+    parser.add_argument("--replay-size", type=int, default=train_defaults.replay_size)
+    parser.add_argument("--ensemble-n", type=int, default=train_defaults.ensemble_n, help="Number of SAC agents.")
+    parser.add_argument("--eval-every", type=int, default=train_defaults.eval_every, help="Training progress print interval.")
+    parser.add_argument("--hidden", type=int, default=train_defaults.hidden, help="Hidden size for SAC networks.")
+    parser.add_argument("--gamma", type=float, default=train_defaults.gamma)
+    parser.add_argument("--tau", type=float, default=train_defaults.tau)
+    parser.add_argument("--lr-actor", type=float, default=train_defaults.lr_actor)
+    parser.add_argument("--lr-critic", type=float, default=train_defaults.lr_critic)
+    parser.add_argument("--lr-alpha", type=float, default=train_defaults.lr_alpha)
+    parser.add_argument("--target-entropy", type=float, default=train_defaults.target_entropy)
+    parser.add_argument(
+        "--reward-on-action-only",
+        action=argparse.BooleanOptionalAction,
+        default=train_defaults.reward_on_action_only,
+        help="If true, replay reward is nonzero only on recorded light-on frames.",
+    )
+    parser.add_argument("--reward-clip", type=float, default=train_defaults.reward_clip)
+    parser.add_argument(
+        "--target-mode",
+        choices=TARGET_MODE_CHOICES,
+        default=train_defaults.target_mode,
+        help="How to choose the SAC target state from the training split.",
+    )
+    parser.add_argument("--target-index", type=int, default=train_defaults.target_index)
+    parser.add_argument("--target-file", type=str, default=train_defaults.target_file)
     return parser.parse_args()
-
-
-def resolve_device(device_arg: str) -> str:
-    value = device_arg.lower()
-    if value == "auto":
-        return "cuda:0" if torch.cuda.is_available() else "cpu"
-    if value.startswith("cuda") and not torch.cuda.is_available():
-        print(f"[WARN] CUDA unavailable, fallback to CPU (requested={device_arg})")
-        return "cpu"
-    return device_arg
 
 
 def load_pickled_messages(path: Path) -> List[dict]:
@@ -392,8 +491,394 @@ def ensure_parent(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
 
 
-def main() -> None:
-    args = parse_args()
+def generate_messages_from_h5(
+    h5_path: Path,
+    signal_source: str,
+    signal_field: str,
+    output_channel_sources: Optional[str],
+    fill_missing: str,
+    limit_frames: int,
+) -> Tuple[List[dict], Dict[str, Any]]:
+    """Generate virtual ZMQ messages through sac.h5_to_zmq, keeping them in memory."""
+    output_sources = output_channel_sources or f"{signal_source},zero,zero"
+    src0, src1, src2 = h5_to_zmq.parse_output_sources(output_sources)
+
+    with h5py.File(h5_path, "r") as h5f:
+        unique_ids, unique_times = h5_to_zmq.extract_ids_and_times(h5f, signal_source=signal_source)
+        needed_sources = sorted(set(source for source in (src0, src1, src2) if source != "zero"))
+        source_matrix: Dict[str, np.ndarray] = {}
+        for source in needed_sources:
+            source_matrix[source] = h5_to_zmq.load_channel_matrix(
+                h5f=h5f,
+                channel_name=source,
+                signal_field=signal_field,
+                unique_ids=unique_ids,
+                unique_times=unique_times,
+            )
+
+    for source in list(source_matrix.keys()):
+        source_matrix[source] = h5_to_zmq.apply_fill_policy(source_matrix[source], fill_missing)
+
+    t = int(unique_times.shape[0])
+    n = int(unique_ids.shape[0])
+    output_channels = np.zeros((t, n, 3), dtype=np.float32)
+    for channel_idx, source in enumerate((src0, src1, src2)):
+        if source == "zero":
+            output_channels[:, :, channel_idx] = 0.0
+        else:
+            output_channels[:, :, channel_idx] = source_matrix[source]
+
+    messages = h5_to_zmq.build_messages(
+        unique_ids=unique_ids,
+        unique_times=unique_times,
+        output_channels=output_channels,
+        limit_frames=int(limit_frames),
+    )
+    meta = {
+        "signal_source": signal_source,
+        "signal_field": signal_field,
+        "output_channel_sources": [src0, src1, src2],
+        "fill_missing": fill_missing,
+        "source_timepoints": int(t),
+        "generated_messages": int(len(messages)),
+        "neurons": int(n),
+    }
+    return messages, meta
+
+
+def load_light_labels_for_frame_times(h5_path: Path, frame_times: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Expand data_loader light intervals onto generated message frame_time values."""
+    interval_key = "data_loader/highlight_data/light_on_interval_in_volume"
+    with h5py.File(h5_path, "r") as h5f:
+        if interval_key not in h5f:
+            raise KeyError(f"missing light interval key: {interval_key}")
+        intervals = np.asarray(h5f[interval_key][:], dtype=np.float32)
+
+    times = np.asarray(frame_times, dtype=np.float32).reshape(-1)
+    labels = np.zeros(times.shape[0], dtype=np.float32)
+    for start, end in intervals:
+        mask = (times >= float(start)) & (times <= float(end))
+        labels[mask] = 1.0
+    return labels, intervals
+
+
+def messages_to_feature_matrix(
+    messages: Sequence[dict],
+    channel_index: int,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Convert ZMQ message fluorescence into a time-major feature matrix by neuron id."""
+    if not messages:
+        raise ValueError("messages must be non-empty")
+
+    id_chunks: List[np.ndarray] = []
+    for message in messages:
+        ids_raw = np.asarray(message.get("neuron_pred_ids", []), dtype=np.float64).reshape(-1)
+        valid = np.isfinite(ids_raw) & np.isclose(ids_raw, np.round(ids_raw)) & (ids_raw >= 0)
+        if np.any(valid):
+            id_chunks.append(np.round(ids_raw[valid]).astype(np.int64))
+    if not id_chunks:
+        raise ValueError("No valid neuron_pred_ids found in ZMQ messages.")
+
+    neuron_ids = np.unique(np.concatenate(id_chunks))
+    id_to_col = {int(neuron_id): idx for idx, neuron_id in enumerate(neuron_ids.tolist())}
+    features = np.full((len(messages), neuron_ids.shape[0]), np.nan, dtype=np.float32)
+    coverage = np.zeros(len(messages), dtype=np.float32)
+
+    for i, message in enumerate(messages):
+        fluorescence = np.asarray(message.get("fluorescence"), dtype=np.float32)
+        online_ids_raw = np.asarray(message.get("neuron_pred_ids", []), dtype=np.float64).reshape(-1)
+        if fluorescence.ndim == 1:
+            if int(channel_index) != 0:
+                raise ValueError(f"channel_index={channel_index} but message fluorescence is 1D")
+            values = fluorescence.reshape(-1)
+        elif fluorescence.ndim >= 2:
+            if int(channel_index) < 0 or int(channel_index) >= fluorescence.shape[1]:
+                raise ValueError(
+                    f"channel_index out of range: {channel_index}, available=[0,{fluorescence.shape[1] - 1}]"
+                )
+            values = fluorescence[:, int(channel_index)].reshape(-1)
+        else:
+            raise ValueError(f"unexpected fluorescence shape: {fluorescence.shape}")
+
+        count = min(values.shape[0], online_ids_raw.shape[0])
+        matched = 0
+        for row_idx in range(count):
+            neuron_id_raw = online_ids_raw[row_idx]
+            if not (np.isfinite(neuron_id_raw) and np.isclose(neuron_id_raw, round(neuron_id_raw))):
+                continue
+            neuron_id = int(round(float(neuron_id_raw)))
+            col_idx = id_to_col.get(neuron_id)
+            if col_idx is None:
+                continue
+            value = float(values[row_idx])
+            if np.isfinite(value):
+                features[i, col_idx] = value
+                matched += 1
+        coverage[i] = float(matched / max(1, neuron_ids.shape[0]))
+
+    return features, neuron_ids.astype(np.int64), coverage
+
+
+def compute_binary_metrics(pred: np.ndarray, truth: np.ndarray) -> Dict[str, Any]:
+    pred_bool = np.asarray(pred).reshape(-1).astype(np.int8) > 0
+    truth_bool = np.asarray(truth).reshape(-1).astype(np.int8) > 0
+    if pred_bool.shape[0] != truth_bool.shape[0]:
+        raise ValueError(f"pred/truth length mismatch: {pred_bool.shape[0]} vs {truth_bool.shape[0]}")
+
+    tp = int(np.logical_and(pred_bool, truth_bool).sum())
+    tn = int(np.logical_and(~pred_bool, ~truth_bool).sum())
+    fp = int(np.logical_and(pred_bool, ~truth_bool).sum())
+    fn = int(np.logical_and(~pred_bool, truth_bool).sum())
+
+    def div_or_none(num: int, den: int) -> Optional[float]:
+        return float(num / den) if den else None
+
+    precision = div_or_none(tp, tp + fp)
+    recall = div_or_none(tp, tp + fn)
+    f1 = None
+    if precision is not None and recall is not None and (precision + recall) > 0:
+        f1 = float(2 * precision * recall / (precision + recall))
+
+    return {
+        "count": int(pred_bool.shape[0]),
+        "tp": tp,
+        "tn": tn,
+        "fp": fp,
+        "fn": fn,
+        "accuracy": div_or_none(tp + tn, pred_bool.shape[0]),
+        "precision": precision,
+        "recall": recall,
+        "f1": f1,
+    }
+
+
+def build_test_prediction_rows(
+    ensemble: Any,
+    states: np.ndarray,
+    messages: Sequence[dict],
+    light: np.ndarray,
+    split_idx: int,
+    threshold: float,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    test_indices = np.arange(int(split_idx), len(messages), dtype=np.int64)
+    ready_mask = np.isfinite(states[test_indices]).all(axis=1)
+    ready_indices = test_indices[ready_mask]
+
+    p_action1 = np.zeros(test_indices.shape[0], dtype=np.float32)
+    pred_action = np.zeros(test_indices.shape[0], dtype=np.int64)
+    if ready_indices.shape[0] > 0:
+        probs = ensemble.act_prob(states[ready_indices].astype(np.float32))
+        ready_p = probs[:, 1].astype(np.float32)
+        p_action1[ready_mask] = ready_p
+        pred_action[ready_mask] = (ready_p >= float(threshold)).astype(np.int64)
+
+    for local_idx, seq_idx in enumerate(test_indices.tolist()):
+        message = messages[seq_idx]
+        recorded = int(1 if float(light[seq_idx]) > 0.5 else 0)
+        predicted = int(pred_action[local_idx])
+        rows.append(
+            {
+                "seq_idx": int(seq_idx),
+                "volume_name": str(message.get("volume_name", "<unknown>")),
+                "frame_index": int(extract_frame_index(message, fallback=seq_idx)),
+                "frame_time": float(message.get("frame_time", np.nan)),
+                "split": "test",
+                "state_ready": int(1 if ready_mask[local_idx] else 0),
+                "pred_light_on": predicted,
+                "p_light_on": float(p_action1[local_idx]),
+                "recorded_light_on": recorded,
+                "correct": int(1 if predicted == recorded else 0) if ready_mask[local_idx] else "",
+            }
+        )
+
+    if ready_indices.shape[0] > 0:
+        truth_ready = (light[ready_indices] > 0.5).astype(np.int64)
+        pred_ready = pred_action[ready_mask]
+        metrics = compute_binary_metrics(pred_ready, truth_ready)
+        metrics.update(
+            {
+                "test_frames": int(test_indices.shape[0]),
+                "test_ready_frames": int(ready_indices.shape[0]),
+                "pred_light_on_ratio": float(pred_ready.mean()) if pred_ready.size else 0.0,
+                "recorded_light_on_ratio": float(truth_ready.mean()) if truth_ready.size else 0.0,
+                "mean_p_light_on": float(p_action1[ready_mask].mean()) if ready_indices.shape[0] else 0.0,
+            }
+        )
+    else:
+        metrics = {
+            "test_frames": int(test_indices.shape[0]),
+            "test_ready_frames": 0,
+            "pred_light_on_ratio": 0.0,
+            "recorded_light_on_ratio": 0.0,
+            "mean_p_light_on": 0.0,
+        }
+    return rows, metrics
+
+
+def run_train_zmq_split(args: argparse.Namespace) -> None:
+    device = resolve_device(args.device)
+    signal_source = str(args.signal_source or DEFAULT_SIGNAL_SOURCE)
+    if signal_source not in SIGNAL_SOURCE_CHOICES:
+        raise ValueError(f"signal_source must be one of {SIGNAL_SOURCE_CHOICES}, got {signal_source!r}")
+    if not (0.0 < float(args.split_ratio) < 1.0):
+        raise ValueError(f"split_ratio must be between 0 and 1, got {args.split_ratio}")
+
+    h5_path = resolve_input_path(args.h5_path, "h5")
+    output_zmq_pkl = resolve_output_path(args.output_zmq_pkl)
+    out_dir = resolve_output_path(args.out_dir)
+    output_csv = resolve_output_path(args.output_csv)
+    output_summary_json = resolve_output_path(args.output_summary_json)
+
+    print(f"[ZMQ] h5={h5_path}")
+    messages, generation_meta = generate_messages_from_h5(
+        h5_path=h5_path,
+        signal_source=signal_source,
+        signal_field=str(args.signal_field),
+        output_channel_sources=args.output_channel_sources,
+        fill_missing=str(args.h5_fill_missing),
+        limit_frames=int(args.limit_frames),
+    )
+    if len(messages) < 10:
+        raise ValueError(f"Too few generated ZMQ messages: {len(messages)}")
+
+    ensure_parent(output_zmq_pkl)
+    h5_to_zmq.save_pickle_stream(messages, output_zmq_pkl)
+    print(f"[ZMQ] generated={len(messages)}, saved={output_zmq_pkl}")
+
+    frame_times = np.asarray([float(message.get("frame_time", np.nan)) for message in messages], dtype=np.float32)
+    light, light_intervals = load_light_labels_for_frame_times(h5_path, frame_times)
+    features, neuron_ids, coverage = messages_to_feature_matrix(messages, channel_index=int(args.channel_index))
+
+    total_frames = len(messages)
+    split_idx = int(np.floor(total_frames * float(args.split_ratio)))
+    min_train_end = int(args.stack_frames) + 5
+    if split_idx < min_train_end or split_idx >= total_frames:
+        raise ValueError(
+            f"Invalid train split: split_idx={split_idx}, total_frames={total_frames}, "
+            f"minimum_train_end={min_train_end}"
+        )
+
+    train_cfg = TrainConfig(
+        h5_path=str(h5_path),
+        signal_source=signal_source,
+        out_dir=str(out_dir),
+        device=device,
+        seed=int(args.seed),
+        pca_dim=int(args.pca_dim),
+        stack_frames=int(args.stack_frames),
+        gamma=float(args.gamma),
+        tau=float(args.tau),
+        batch_size=int(args.batch_size),
+        updates=int(args.updates),
+        warmup_samples=int(args.warmup_samples),
+        replay_size=int(args.replay_size),
+        lr_actor=float(args.lr_actor),
+        lr_critic=float(args.lr_critic),
+        lr_alpha=float(args.lr_alpha),
+        hidden=int(args.hidden),
+        target_entropy=float(args.target_entropy),
+        reward_on_action_only=bool(args.reward_on_action_only),
+        reward_clip=float(args.reward_clip),
+        ensemble_n=int(args.ensemble_n),
+        eval_every=int(args.eval_every),
+        target_mode=str(args.target_mode),
+        target_index=args.target_index,
+        target_file=args.target_file,
+    )
+    train_result = train_sac_from_arrays(features[:split_idx], light[:split_idx], train_cfg)
+    ensemble = train_result["ensemble"]
+    pca = train_result["pca"]
+    states = project_states_with_pca(features, pca, stack_frames=int(args.stack_frames))
+    pca_meta = {
+        "pca_dim": int(getattr(pca, "n_components_", args.pca_dim)),
+        "stack_frames": int(args.stack_frames),
+        "state_dim": int(states.shape[1]),
+        "pca_train_explained_variance_ratio": [
+            float(x) for x in np.asarray(pca.explained_variance_ratio_).reshape(-1).tolist()
+        ],
+        "pca_train_cumulative_variance": float(np.sum(pca.explained_variance_ratio_)),
+    }
+    out_dir.mkdir(parents=True, exist_ok=True)
+    np.save(out_dir / "neuron_ids.npy", neuron_ids.astype(np.int64))
+
+    rows, prediction_stats = build_test_prediction_rows(
+        ensemble=ensemble,
+        states=states,
+        messages=messages,
+        light=light,
+        split_idx=split_idx,
+        threshold=float(args.action_threshold),
+    )
+
+    ensure_parent(output_csv)
+    fieldnames = [
+        "seq_idx",
+        "volume_name",
+        "frame_index",
+        "frame_time",
+        "split",
+        "state_ready",
+        "pred_light_on",
+        "p_light_on",
+        "recorded_light_on",
+        "correct",
+    ]
+    with output_csv.open("w", encoding="utf-8", newline="") as writer:
+        csv_writer = csv.DictWriter(writer, fieldnames=fieldnames)
+        csv_writer.writeheader()
+        csv_writer.writerows(rows)
+
+    summary = {
+        "mode": "train-zmq-split",
+        "h5_path": str(h5_path),
+        "output_zmq_pkl": str(output_zmq_pkl),
+        "out_dir": str(out_dir),
+        "output_csv": str(output_csv),
+        "total_frames": int(total_frames),
+        "train_frames": int(split_idx),
+        "test_frames": int(total_frames - split_idx),
+        "split_ratio": float(args.split_ratio),
+        "split_frame_time": float(frame_times[split_idx]) if split_idx < frame_times.shape[0] else None,
+        "signal_source": signal_source,
+        "channel_index": int(args.channel_index),
+        "light_interval_count": int(light_intervals.shape[0]),
+        "train_recorded_light_on_ratio": float((light[:split_idx] > 0.5).mean()) if split_idx > 0 else 0.0,
+        "test_recorded_light_on_ratio": float((light[split_idx:] > 0.5).mean()) if split_idx < len(light) else 0.0,
+        "mean_message_coverage": float(np.mean(coverage)) if coverage.size else 0.0,
+        "median_message_coverage": float(np.median(coverage)) if coverage.size else 0.0,
+        "generation": generation_meta,
+        "pca": pca_meta,
+        "replay": train_result["dataset_stats"],
+        "pseudo_reference": train_result["pseudo_reference"],
+        "train": train_result["ensemble_summary"],
+        "agent_summaries": train_result["agent_summaries"],
+        "prediction": prediction_stats,
+        "action_threshold": float(args.action_threshold),
+        "device": device,
+        "note": (
+            "ZMQ messages are generated via sac.h5_to_zmq. Training is delegated to "
+            "sac.train_sac.train_sac_from_arrays on the first split_ratio messages; "
+            "the final segment is used for light on/off decisions."
+        ),
+    }
+
+    ensure_parent(output_summary_json)
+    with output_summary_json.open("w", encoding="utf-8") as writer:
+        json.dump(summary, writer, ensure_ascii=False, indent=2)
+
+    print(
+        f"[DONE] train={split_idx}, test={total_frames - split_idx}, "
+        f"test_pred_light_ratio={prediction_stats.get('pred_light_on_ratio', 0.0):.4f}, "
+        f"test_recorded_light_ratio={prediction_stats.get('recorded_light_on_ratio', 0.0):.4f}"
+    )
+    if prediction_stats.get("accuracy") is not None:
+        print(f"[DONE] test_accuracy={prediction_stats['accuracy']:.4f}")
+    print(f"[DONE] predictions={output_csv}")
+    print(f"[DONE] summary={output_summary_json}")
+
+
+def run_checkpoint_replay(args: argparse.Namespace) -> None:
     device = resolve_device(args.device)
     input_pkl = resolve_input_path(args.input_pkl, "input pickle")
     run_dir = resolve_input_path(args.run_dir, "run dir")
@@ -508,6 +993,14 @@ def main() -> None:
     print(f"[DONE] frames={len(rows)}, ready={ready_count}, action1={action_sum}")
     print(f"[DONE] csv={output_csv}")
     print(f"[DONE] summary={output_summary_json}")
+
+
+def main() -> None:
+    args = parse_args()
+    if args.mode == "checkpoint-replay":
+        run_checkpoint_replay(args)
+    else:
+        run_train_zmq_split(args)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+import warnings
 from typing import Any, Optional
 
 import numpy as np
@@ -37,12 +38,16 @@ def find_most_light_responsive_neuron(ratio: np.ndarray, e: np.ndarray) -> dict[
     delta_on = delta[on_mask]
     delta_off = delta[off_mask]
 
-    mu_on = np.nanmean(delta_on, axis=0)
-    mu_off = np.nanmean(delta_off, axis=0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=RuntimeWarning)
+        mu_on = np.nanmean(delta_on, axis=0)
+        mu_off = np.nanmean(delta_off, axis=0)
     diff = mu_on - mu_off
 
-    var_on = np.nanvar(delta_on, axis=0)
-    var_off = np.nanvar(delta_off, axis=0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=RuntimeWarning)
+        var_on = np.nanvar(delta_on, axis=0)
+        var_off = np.nanvar(delta_off, axis=0)
     pooled_std = np.sqrt(0.5 * (var_on + var_off) + 1e-8)
     effect = diff / pooled_std
 
@@ -100,12 +105,16 @@ def estimate_light_effect_for_neuron(ratio: np.ndarray, e: np.ndarray, neuron_in
     if on.size == 0 or off.size == 0:
         raise ValueError("Need both light-on and light-off samples to estimate responsiveness.")
 
-    mu_on = float(np.nanmean(on))
-    mu_off = float(np.nanmean(off))
+    mu_on = finite_mean(on)
+    mu_off = finite_mean(off)
+    if not np.isfinite(mu_on) or not np.isfinite(mu_off):
+        raise ValueError(f"Selected neuron {neuron_index} has no finite light-on/off deltas.")
     diff = mu_on - mu_off
 
-    var_on = float(np.nanvar(on))
-    var_off = float(np.nanvar(off))
+    on_finite = on[np.isfinite(on)]
+    off_finite = off[np.isfinite(off)]
+    var_on = float(np.var(on_finite)) if on_finite.size > 0 else 0.0
+    var_off = float(np.var(off_finite)) if off_finite.size > 0 else 0.0
     pooled_std = float(np.sqrt(0.5 * (var_on + var_off) + 1e-8))
     effect = float(diff / pooled_std)
 
@@ -162,6 +171,12 @@ def decide_actions(
     return actions
 
 
+def finite_mean(x: np.ndarray) -> float:
+    arr = np.asarray(x, dtype=np.float32).reshape(-1)
+    arr = arr[np.isfinite(arr)]
+    return float(arr.mean()) if arr.size > 0 else float("nan")
+
+
 def compute_offline_metrics(
     ratio: np.ndarray,
     e: np.ndarray,
@@ -194,21 +209,26 @@ def compute_offline_metrics(
     d_t = np.linalg.norm(states[start:end] - target_state, axis=-1)
     d_t3 = np.linalg.norm(states[start + 3 : end + 3] - target_state, axis=-1)
     reward_raw = d_t - d_t3
+    reward_lift = reward_raw - float(np.mean(reward_raw))
 
     if reward_on_action_only:
         reward_pred = reward_raw * a_pred.astype(np.float32)
         reward_rec = reward_raw * a_rec.astype(np.float32)
+        reward_lift_pred = reward_lift * a_pred.astype(np.float32)
+        reward_lift_rec = reward_lift * a_rec.astype(np.float32)
     else:
         reward_pred = reward_raw
         reward_rec = reward_raw
+        reward_lift_pred = reward_lift
+        reward_lift_rec = reward_lift
 
     trace = ratio[:, selected_idx]
     abs_err = np.abs(trace - target_value)
     finite_err = np.isfinite(abs_err)
-    mae_all = float(np.nanmean(abs_err)) if int(finite_err.sum()) > 0 else float("nan")
+    mae_all = finite_mean(abs_err) if int(finite_err.sum()) > 0 else float("nan")
 
     abs_err_eval = abs_err[start:end]
-    mae_eval = float(np.nanmean(abs_err_eval)) if abs_err_eval.size > 0 else float("nan")
+    mae_eval = finite_mean(abs_err_eval)
 
     # One-step error change: negative means moving closer to target.
     err_t = np.abs(trace[:-1] - target_value)
@@ -217,8 +237,15 @@ def compute_offline_metrics(
 
     pred_mask = actions_pred[:-1] == 1
     rec_mask = e_bin[:-1] == 1
-    pred_delta_mean = float(np.nanmean(err_delta[pred_mask])) if int(pred_mask.sum()) > 0 else float("nan")
-    rec_delta_mean = float(np.nanmean(err_delta[rec_mask])) if int(rec_mask.sum()) > 0 else float("nan")
+    pred_delta_mean = finite_mean(err_delta[pred_mask]) if int(pred_mask.sum()) > 0 else float("nan")
+    rec_delta_mean = finite_mean(err_delta[rec_mask]) if int(rec_mask.sum()) > 0 else float("nan")
+
+    pred_eval_mask = a_pred == 1
+    rec_eval_mask = a_rec == 1
+    pred_conditional_raw = float(np.mean(reward_raw[pred_eval_mask])) if int(pred_eval_mask.sum()) > 0 else float("nan")
+    rec_conditional_raw = float(np.mean(reward_raw[rec_eval_mask])) if int(rec_eval_mask.sum()) > 0 else float("nan")
+    pred_positive_pick = float((reward_raw[pred_eval_mask] > 0).mean()) if int(pred_eval_mask.sum()) > 0 else float("nan")
+    rec_positive_pick = float((reward_raw[rec_eval_mask] > 0).mean()) if int(rec_eval_mask.sum()) > 0 else float("nan")
 
     return {
         "eval_start": int(start),
@@ -235,6 +262,14 @@ def compute_offline_metrics(
         "pseudo_reward_mean_recorded": float(np.mean(reward_rec)),
         "pseudo_reward_sum_pred": float(np.sum(reward_pred)),
         "pseudo_reward_sum_recorded": float(np.sum(reward_rec)),
+        "pseudo_reward_lift_mean_pred": float(np.mean(reward_lift_pred)),
+        "pseudo_reward_lift_mean_recorded": float(np.mean(reward_lift_rec)),
+        "pseudo_reward_lift_sum_pred": float(np.sum(reward_lift_pred)),
+        "pseudo_reward_lift_sum_recorded": float(np.sum(reward_lift_rec)),
+        "pseudo_reward_conditional_raw_mean_pred": pred_conditional_raw,
+        "pseudo_reward_conditional_raw_mean_recorded": rec_conditional_raw,
+        "pseudo_reward_positive_pick_ratio_pred": pred_positive_pick,
+        "pseudo_reward_positive_pick_ratio_recorded": rec_positive_pick,
         "pseudo_reward_raw_mean": float(np.mean(reward_raw)),
         "pseudo_reward_raw_sum": float(np.sum(reward_raw)),
     }
@@ -386,8 +421,9 @@ def main() -> None:
         raise ValueError(f"Selected neuron {selected_idx} has no finite values.")
 
     if args.target_value is None:
-        k = max(1, min(int(args.target_last_k), finite_trace.shape[0]))
-        target_value = float(np.nanmean(selected_trace[-k:]))
+        finite_idx = np.flatnonzero(np.isfinite(selected_trace))
+        k = max(1, min(int(args.target_last_k), finite_idx.shape[0]))
+        target_value = finite_mean(selected_trace[finite_idx[-k:]])
     else:
         target_value = float(args.target_value)
 
@@ -462,6 +498,8 @@ def main() -> None:
     print(f"Deadband: {deadband:.6f}")
     print(f"Pseudo reward mean (naive): {metrics['pseudo_reward_mean_pred']:.6f}")
     print(f"Pseudo reward mean (recorded): {metrics['pseudo_reward_mean_recorded']:.6f}")
+    print(f"Pseudo reward lift mean (naive): {metrics['pseudo_reward_lift_mean_pred']:.6f}")
+    print(f"Pseudo reward lift mean (recorded): {metrics['pseudo_reward_lift_mean_recorded']:.6f}")
     if plot_path is not None:
         print(f"Diagnostics figure: {plot_path}")
 

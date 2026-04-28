@@ -322,6 +322,36 @@ def build_states(
     return states, pca
 
 
+def project_states_with_pca(
+    ratio_t116: np.ndarray,
+    pca: PCA,
+    stack_frames: int = 5,
+) -> np.ndarray:
+    """Project new time-major features with an existing PCA, then stack frames."""
+    ratio_t116 = np.asarray(ratio_t116, dtype=np.float32)
+    if ratio_t116.ndim != 2:
+        raise ValueError(f"ratio_t116 must be 2D, got shape={ratio_t116.shape}")
+
+    pca_mean = np.asarray(pca.mean_, dtype=np.float32).reshape(-1)
+    if ratio_t116.shape[1] != pca_mean.shape[0]:
+        raise ValueError(f"PCA feature dim mismatch: ratio={ratio_t116.shape[1]}, pca={pca_mean.shape[0]}")
+
+    bad_mask = ~np.isfinite(ratio_t116)
+    if bool(bad_mask.any()):
+        x = ratio_t116.copy()
+        row_idx, col_idx = np.where(bad_mask)
+        x[row_idx, col_idx] = pca_mean[col_idx]
+        ratio_t116 = np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
+
+    z_t = pca.transform(ratio_t116).astype(np.float32)
+    t, pca_dim = z_t.shape
+    state_dim = pca_dim * int(stack_frames)
+    states = np.full((t, state_dim), np.nan, dtype=np.float32)
+    for i in range(int(stack_frames) - 1, t):
+        states[i] = z_t[i - int(stack_frames) + 1 : i + 1].reshape(-1).astype(np.float32)
+    return states
+
+
 def select_target(
     states_t20: np.ndarray, mode: str, index: Optional[int], file_path: Optional[str]
 ) -> np.ndarray:
@@ -331,7 +361,7 @@ def select_target(
         raise ValueError("没有可用 state（可能数据太短或堆叠参数不合理）")
 
     if mode == "mean_last":
-        k = min(50, valid.shape[0])
+        k = min(5, valid.shape[0])
         return valid[-k:].mean(axis=0)
     if mode == "from_index":
         if index is None:

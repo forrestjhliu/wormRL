@@ -8,11 +8,11 @@ import torch
 from tqdm import trange
 
 try:
-    from .config import add_train_args, set_seed, train_config_from_args
+    from .config import TrainConfig, add_train_args, set_seed, train_config_from_args
     from .data_utils import build_offline_replay, build_states, load_h5, select_target
     from .sac_agent import FastReplay, VectorizedSACEnsemble
 except ImportError:
-    from config import add_train_args, set_seed, train_config_from_args
+    from config import TrainConfig, add_train_args, set_seed, train_config_from_args
     from data_utils import build_offline_replay, build_states, load_h5, select_target
     from sac_agent import FastReplay, VectorizedSACEnsemble
 
@@ -96,6 +96,111 @@ def compute_convergence_metrics(
     }
 
 
+def build_pseudo_reward_eval(states_t: np.ndarray, target: np.ndarray):
+    """Build a replay-aligned offline evaluation window for policy pseudo reward."""
+    states = np.asarray(states_t, dtype=np.float32)
+    target = np.asarray(target, dtype=np.float32).reshape(-1)
+    valid_mask = np.isfinite(states).all(axis=1)
+    if not bool(valid_mask.any()):
+        raise ValueError("No finite states for pseudo reward evaluation.")
+
+    start = int(np.argmax(valid_mask))
+    end = int(states.shape[0] - 4)
+    if end <= start:
+        raise ValueError(f"Not enough data for pseudo reward evaluation: start={start}, end={end}")
+
+    cur = states[start:end]
+    fut = states[start + 3 : end + 3]
+    pair_mask = np.isfinite(cur).all(axis=1) & np.isfinite(fut).all(axis=1)
+    if not bool(pair_mask.any()):
+        raise ValueError("No finite state pairs for pseudo reward evaluation.")
+
+    eval_states = cur[pair_mask].astype(np.float32)
+    future_states = fut[pair_mask].astype(np.float32)
+    indices = np.arange(start, end, dtype=np.int64)[pair_mask]
+
+    d_t = np.linalg.norm(eval_states - target, axis=-1)
+    d_t3 = np.linalg.norm(future_states - target, axis=-1)
+    raw = (d_t - d_t3).astype(np.float32)
+    raw_mean = float(raw.mean())
+    centered = (raw - raw_mean).astype(np.float32)
+
+    return {
+        "states": eval_states,
+        "indices": indices,
+        "raw": raw,
+        "centered": centered,
+        "start_index": int(start),
+        "end_index_exclusive": int(end),
+        "eval_steps": int(eval_states.shape[0]),
+        "raw_mean": raw_mean,
+        "raw_std": float(raw.std()),
+        "raw_positive_ratio": float((raw > 0).mean()),
+        "raw_sum": float(raw.sum()),
+    }
+
+
+def compute_pseudo_reward_metrics(
+    prob_action1: np.ndarray,
+    raw_reward: np.ndarray,
+    centered_reward: np.ndarray,
+    threshold: float = 0.5,
+    prefix: str = "pseudo_reward",
+):
+    """Score a policy by weighting replay-style reward with its action-1 choices."""
+    p1 = np.asarray(prob_action1, dtype=np.float32).reshape(-1)
+    raw = np.asarray(raw_reward, dtype=np.float32).reshape(-1)
+    centered = np.asarray(centered_reward, dtype=np.float32).reshape(-1)
+    if not (p1.shape[0] == raw.shape[0] == centered.shape[0]):
+        raise ValueError(
+            f"Pseudo reward shape mismatch: p1={p1.shape}, raw={raw.shape}, centered={centered.shape}"
+        )
+
+    hard = (p1 > float(threshold)).astype(np.float32)
+    picked = hard > 0.5
+    action_count = int(picked.sum())
+    if action_count:
+        conditional_raw = float(raw[picked].mean())
+        conditional_lift = float(centered[picked].mean())
+        positive_pick_ratio = float((raw[picked] > 0).mean())
+    else:
+        conditional_raw = float("nan")
+        conditional_lift = float("nan")
+        positive_pick_ratio = float("nan")
+
+    return {
+        f"{prefix}_soft_raw": float(np.mean(raw * p1)),
+        f"{prefix}_hard_raw": float(np.mean(raw * hard)),
+        f"{prefix}_soft_lift": float(np.mean(centered * p1)),
+        f"{prefix}_hard_lift": float(np.mean(centered * hard)),
+        f"{prefix}_hard_raw_sum": float(np.sum(raw * hard)),
+        f"{prefix}_hard_lift_sum": float(np.sum(centered * hard)),
+        f"{prefix}_action1_ratio": float(hard.mean()),
+        f"{prefix}_action1_count": action_count,
+        f"{prefix}_conditional_raw_mean": conditional_raw,
+        f"{prefix}_conditional_lift_mean": conditional_lift,
+        f"{prefix}_positive_pick_ratio": positive_pick_ratio,
+        f"{prefix}_raw_mean": float(raw.mean()),
+        f"{prefix}_raw_std": float(raw.std()),
+        f"{prefix}_threshold": float(threshold),
+    }
+
+
+def update_best_pseudo_reward_summary(summary_item, eval_history) -> None:
+    for key in (
+        "pseudo_reward_soft_lift",
+        "pseudo_reward_hard_lift",
+        "pseudo_reward_soft_raw",
+        "pseudo_reward_hard_raw",
+    ):
+        valid = [x for x in eval_history if np.isfinite(float(x.get(key, float("nan"))))]
+        if not valid:
+            continue
+        best = max(valid, key=lambda x: float(x[key]))
+        summary_item[f"best_{key}"] = float(best[key])
+        summary_item[f"best_{key}_step"] = int(best["step"])
+
+
 def save_agent_convergence_plot(
     out_dir: str,
     agent_idx: int,
@@ -121,9 +226,11 @@ def save_agent_convergence_plot(
     entropy = np.asarray([x["entropy"] for x in eval_history], dtype=np.float32)
     score = np.asarray([x["convergence_score"] for x in eval_history], dtype=np.float32)
     converged = np.asarray([1.0 if x["converged_now"] else 0.0 for x in eval_history], dtype=np.float32)
+    pseudo_soft_lift = np.asarray([x.get("pseudo_reward_soft_lift", np.nan) for x in eval_history], dtype=np.float32)
+    pseudo_hard_lift = np.asarray([x.get("pseudo_reward_hard_lift", np.nan) for x in eval_history], dtype=np.float32)
 
-    fig, axes = plt.subplots(3, 1, figsize=(10, 11), sharex=True)
-    ax0, ax1, ax2 = axes
+    fig, axes = plt.subplots(4, 1, figsize=(10, 13), sharex=True)
+    ax0, ax1, ax2, ax3 = axes
 
     ax0.plot(steps, q1, label="q1_loss", color="#1f77b4", linewidth=1.8)
     ax0.plot(steps, q2, label="q2_loss", color="#ff7f0e", linewidth=1.8)
@@ -141,10 +248,17 @@ def save_agent_convergence_plot(
     ax2.plot(steps, score, label="convergence_score", color="#d62728", linewidth=2.0)
     ax2.axhline(float(score_threshold), color="#17becf", linestyle="--", linewidth=1.5, label="score_threshold")
     ax2.scatter(steps, np.where(converged > 0.5, score, np.nan), color="#111111", s=24, label="converged_eval")
-    ax2.set_xlabel("Training Step")
     ax2.set_ylabel("Score (lower is better)")
     ax2.grid(alpha=0.3, linestyle="--")
     ax2.legend(loc="best")
+
+    ax3.plot(steps, pseudo_soft_lift, label="pseudo_reward_soft_lift", color="#2ca02c", linewidth=1.8)
+    ax3.plot(steps, pseudo_hard_lift, label="pseudo_reward_hard_lift", color="#ff7f0e", linewidth=1.5)
+    ax3.axhline(0.0, color="#777777", linestyle="--", linewidth=1.0)
+    ax3.set_xlabel("Training Step")
+    ax3.set_ylabel("Pseudo Reward")
+    ax3.grid(alpha=0.3, linestyle="--")
+    ax3.legend(loc="best")
 
     for ax in axes:
         ax.axvline(stop_step, color="#444444", linestyle=":", linewidth=1.2)
@@ -161,26 +275,20 @@ def save_agent_convergence_plot(
     return plot_path
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    add_train_args(ap)
-    args = ap.parse_args()
-    cfg = train_config_from_args(args)
-    print_cuda_debug_info()
-    cfg.device = resolve_device(cfg.device)
-
-    if cfg.device.startswith("cuda") and torch.cuda.is_available():
-        gpu_name = torch.cuda.get_device_name(torch.device(cfg.device))
-        print(f"[device] Use GPU: {cfg.device} ({gpu_name})")
-    else:
-        print("[device] Use CPU")
-
+def train_sac_from_arrays(
+    ratio: np.ndarray,
+    e: np.ndarray,
+    cfg: TrainConfig,
+    *,
+    write_config: bool = True,
+):
+    """Train the existing offline SAC pipeline from in-memory activity/action arrays."""
     os.makedirs(cfg.out_dir, exist_ok=True)
-    with open(os.path.join(cfg.out_dir, "config.json"), "w", encoding="utf-8") as f:
-        json.dump(asdict(cfg), f, ensure_ascii=False, indent=2)
+    if write_config:
+        with open(os.path.join(cfg.out_dir, "config.json"), "w", encoding="utf-8") as f:
+            json.dump(asdict(cfg), f, ensure_ascii=False, indent=2)
 
     set_seed(cfg.seed)
-    ratio, e = load_h5(cfg.h5_path, signal_source=cfg.signal_source)
     states, pca = build_states(ratio, pca_dim=cfg.pca_dim, stack_frames=cfg.stack_frames)
     target = select_target(states, cfg.target_mode, cfg.target_index, cfg.target_file)
 
@@ -196,8 +304,31 @@ def main():
         reward_clip=cfg.reward_clip,
         replay_size=cfg.replay_size,
     )
+    pseudo_eval = build_pseudo_reward_eval(states, target)
+    recorded_actions = (e[pseudo_eval["indices"]] > 0.5).astype(np.float32)
+    pseudo_reference = {
+        "eval_start": int(pseudo_eval["start_index"]),
+        "eval_end_exclusive": int(pseudo_eval["end_index_exclusive"]),
+        "eval_steps": int(pseudo_eval["eval_steps"]),
+        "raw_mean": float(pseudo_eval["raw_mean"]),
+        "raw_std": float(pseudo_eval["raw_std"]),
+        "raw_positive_ratio": float(pseudo_eval["raw_positive_ratio"]),
+        "raw_sum": float(pseudo_eval["raw_sum"]),
+    }
+    pseudo_reference.update(
+        compute_pseudo_reward_metrics(
+            recorded_actions,
+            pseudo_eval["raw"],
+            pseudo_eval["centered"],
+            threshold=0.5,
+            prefix="recorded_pseudo_reward",
+        )
+    )
+    stats["pseudo_reward_eval"] = pseudo_reference
     with open(os.path.join(cfg.out_dir, "dataset_stats.json"), "w", encoding="utf-8") as f:
         json.dump(stats, f, ensure_ascii=False, indent=2)
+    with open(os.path.join(cfg.out_dir, "pseudo_reward_reference.json"), "w", encoding="utf-8") as f:
+        json.dump(pseudo_reference, f, ensure_ascii=False, indent=2)
 
     state_dim = states.shape[1]
 
@@ -266,13 +397,14 @@ def main():
         # ---- 评估与收敛检测 ----
         if (step + 1) % eval_every == 0:
             # 所有 agent 同时推理 [N, V, 2]
-            all_probs = ensemble.act_prob_per_agent(valid_states)  # [N, V, 2]
+            all_probs = ensemble.act_prob_per_agent(pseudo_eval["states"])  # [N, V, 2]
 
             for agent_idx in range(n_agents):
                 if not active_mask[agent_idx]:
                     continue
 
-                mean_p1 = float(all_probs[agent_idx, :, 1].mean()) if all_probs.shape[1] else 0.0
+                p1 = all_probs[agent_idx, :, 1]
+                mean_p1 = float(p1.mean()) if p1.shape[0] else 0.0
 
                 rec = {
                     "agent": agent_idx,
@@ -286,6 +418,7 @@ def main():
                     "entropy_gap": float(abs(per_m["entropy"][agent_idx].item() - cfg.target_entropy)),
                     "mean_prob_action1": mean_p1,
                 }
+                rec.update(compute_pseudo_reward_metrics(p1, pseudo_eval["raw"], pseudo_eval["centered"]))
                 per_agent["eval_history"][agent_idx].append(rec)
 
                 conv = compute_convergence_metrics(
@@ -353,20 +486,23 @@ def main():
         h = per_agent["eval_history"][agent_idx]
         if len(h):
             summary_item["last_eval"] = h[-1]
+            update_best_pseudo_reward_summary(summary_item, h)
         agent_summaries.append(summary_item)
 
     with open(os.path.join(cfg.out_dir, "agent_stop_summary.json"), "w", encoding="utf-8") as f:
         json.dump(agent_summaries, f, ensure_ascii=False, indent=2)
 
     # ---- 集成评估 ----
-    p = ensemble.act_prob(valid_states)
+    p = ensemble.act_prob(pseudo_eval["states"])
     if p.shape[0]:
         vote = (p[:, 1] > 0.5).astype(np.int64)
         summary = {
             "ensemble_mean_prob_action1": float(p[:, 1].mean()),
             "ensemble_vote_action1_ratio": float(vote.mean()),
-            "valid_states": int(p.shape[0]),
+            "valid_states": int(valid_states.shape[0]),
+            "pseudo_reward_eval_steps": int(p.shape[0]),
         }
+        summary.update(compute_pseudo_reward_metrics(p[:, 1], pseudo_eval["raw"], pseudo_eval["centered"]))
     else:
         summary = {"ensemble_mean_prob_action1": 0.0, "ensemble_vote_action1_ratio": 0.0, "valid_states": 0}
 
@@ -375,6 +511,35 @@ def main():
 
     print("Training finished. Output dir:", cfg.out_dir)
     print("Ensemble summary:", summary)
+    return {
+        "ensemble": ensemble,
+        "states": states,
+        "pca": pca,
+        "target": target,
+        "dataset_stats": stats,
+        "pseudo_reference": pseudo_reference,
+        "agent_summaries": agent_summaries,
+        "ensemble_summary": summary,
+        "out_dir": cfg.out_dir,
+    }
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    add_train_args(ap)
+    args = ap.parse_args()
+    cfg = train_config_from_args(args)
+    print_cuda_debug_info()
+    cfg.device = resolve_device(cfg.device)
+
+    if cfg.device.startswith("cuda") and torch.cuda.is_available():
+        gpu_name = torch.cuda.get_device_name(torch.device(cfg.device))
+        print(f"[device] Use GPU: {cfg.device} ({gpu_name})")
+    else:
+        print("[device] Use CPU")
+
+    ratio, e = load_h5(cfg.h5_path, signal_source=cfg.signal_source)
+    train_sac_from_arrays(ratio, e, cfg)
 
 
 if __name__ == "__main__":
