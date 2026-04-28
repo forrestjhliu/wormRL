@@ -8,10 +8,10 @@ import numpy as np
 
 try:
     from .config import SIGNAL_SOURCE_CHOICES, TARGET_MODE_CHOICES, TrainConfig
-    from .data_utils import build_states, load_h5, select_target
+    from .data_utils import build_states, compute_reward_signal, load_h5, select_target
 except ImportError:
     from config import SIGNAL_SOURCE_CHOICES, TARGET_MODE_CHOICES, TrainConfig
-    from data_utils import build_states, load_h5, select_target
+    from data_utils import build_states, compute_reward_signal, load_h5, select_target
 
 
 def find_most_light_responsive_neuron(ratio: np.ndarray, e: np.ndarray) -> dict[str, Any]:
@@ -196,20 +196,22 @@ def compute_offline_metrics(
     actions_pred = actions_pred[:t]
     states = states[:t]
 
-    valid_mask = ~np.isnan(states).any(axis=1)
-    first_valid = int(np.argmax(valid_mask))
-    start = max(first_valid, 0)
-    end = t - 4
-    if end <= start:
-        raise ValueError(f"Not enough valid data for replay-style evaluation: start={start}, end={end}")
-
+    # 统一奖励信号计算（修改 horizon 或 reward 策略只需改 data_utils.compute_reward_signal 一处）
+    raw, _stats = compute_reward_signal(
+        states,
+        target=np.asarray(target_state, dtype=np.float32).reshape(-1),
+        action_mask=None,
+        normalize=False,
+        clip=0.0,
+    )
+    # 使用 compute_reward_signal 返回的 start/end（与内部一致）
+    start = int(_stats["start_index"])
+    end = int(_stats["end_index_exclusive"])
     a_rec = e_bin[start:end]
     a_pred = actions_pred[start:end]
 
-    d_t = np.linalg.norm(states[start:end] - target_state, axis=-1)
-    d_t3 = np.linalg.norm(states[start + 3 : end + 3] - target_state, axis=-1)
-    reward_raw = d_t - d_t3
-    reward_lift = reward_raw - float(np.mean(reward_raw))
+    reward_raw = raw  # shape (end - start,)
+    reward_lift = reward_raw - float(np.nanmean(reward_raw))
 
     if reward_on_action_only:
         reward_pred = reward_raw * a_pred.astype(np.float32)
@@ -302,9 +304,15 @@ def save_diagnostics_plot(
     start = int(metrics["eval_start"])
     end = int(metrics["eval_end_exclusive"])
 
-    d_t = np.linalg.norm(states[start:end] - target_state, axis=-1)
-    d_t3 = np.linalg.norm(states[start + 3 : end + 3] - target_state, axis=-1)
-    reward_raw = d_t - d_t3
+    # 统一奖励信号（可视化用，与 compute_offline_metrics 逻辑一致）
+    raw_reward, _ = compute_reward_signal(
+        states,
+        target=np.asarray(target_state, dtype=np.float32).reshape(-1),
+        action_mask=None,
+        normalize=False,
+        clip=0.0,
+    )
+    reward_raw = raw_reward
     if reward_on_action_only:
         reward_pred = reward_raw * actions_pred[start:end].astype(np.float32)
         reward_rec = reward_raw * e_bin[start:end].astype(np.float32)

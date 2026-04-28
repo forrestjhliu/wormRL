@@ -3,7 +3,6 @@ from typing import Dict, Optional, Tuple
 import h5py
 import numpy as np
 from sklearn.decomposition import PCA
-import os
 
 try:
     from .config import DEFAULT_SIGNAL_SOURCE, SIGNAL_SOURCE_CHOICES
@@ -12,8 +11,7 @@ except ImportError:
     from config import DEFAULT_SIGNAL_SOURCE, SIGNAL_SOURCE_CHOICES
     from sac_agent import Replay
 
-import json
-import time
+DEFAULT_REWARD_HORIZON = 3
 
 def to_np(x: np.ndarray) -> np.ndarray:
     return np.asarray(x)
@@ -48,38 +46,9 @@ def ensure_time_major(x: np.ndarray, expected_feat: Optional[int] = None) -> np.
 def load_h5(h5_path: str, signal_source: str = DEFAULT_SIGNAL_SOURCE) -> Tuple[np.ndarray, np.ndarray]:
     """Read neural activity and light signal from processed_data.h5 or data_loader_saved.h5."""
     signal_source = normalize_signal_source(signal_source)
-    # 固定写入到本文件目录，避免运行时工作目录不一致导致日志找不到
-    log_dir = os.path.join("outputs", "logs")
-    os.makedirs(log_dir, exist_ok=True)
-    log_path = os.path.join(log_dir, "debug-474700.log")
-    #region agent log (debug-474700) H0
-    try:
-        print(
-            f"[debug-474700] load_h5 called: h5_path={h5_path}, "
-            f"signal_source={signal_source}, log_path={log_path}"
-        )
-        payload = {
-            "sessionId": "474700",
-            "runId": "pre-fix",
-            "hypothesisId": "H0_load_h5_called",
-            "location": "data_utils.py:load_h5",
-            "message": "entered load_h5()",
-            "data": {
-                "h5_path": h5_path,
-                "abs_h5_path": os.path.abspath(h5_path),
-                "signal_source": signal_source,
-            },
-            "timestamp": int(time.time() * 1000),
-        }
-        with open(log_path, "a", encoding="utf-8") as lf:
-            lf.write(json.dumps(payload, ensure_ascii=False) + "\n")
-    except Exception:
-        pass
-    #endregion
 
     with h5py.File(h5_path, "r") as f:
         top_level_keys = list(f.keys())
-        abs_h5_path = os.path.abspath(h5_path)
 
         # 检查是否是 data_loader_saved.h5 格式
         if "data_loader" in top_level_keys:
@@ -91,91 +60,6 @@ def load_h5(h5_path: str, signal_source: str = DEFAULT_SIGNAL_SOURCE) -> Tuple[n
         D_keys = list(f["D"].keys()) if D_exists else []
         ratio_exists = D_exists and "ratio" in f["D"]
         signal_exists = D_exists and signal_source in f["D"]
-        ratio_shape = tuple(f["D"]["ratio"].shape) if ratio_exists else None
-
-        #region agent log (debug-474700) H1
-        try:
-            payload = {
-                "sessionId": "474700",
-                "runId": "pre-fix",
-                "hypothesisId": "H1",
-                "location": "data_utils.py:load_h5",
-                "message": "opened h5; captured top-level keys and paths",
-                "data": {
-                    "h5_path": h5_path,
-                    "abs_h5_path": abs_h5_path,
-                    "exists": os.path.exists(abs_h5_path),
-                    "top_level_keys": top_level_keys,
-                },
-                "timestamp": int(time.time() * 1000),
-            }
-            with open(log_path, "a", encoding="utf-8") as lf:
-                lf.write(json.dumps(payload, ensure_ascii=False) + "\n")
-        except Exception:
-            pass
-        #endregion
-
-        #region agent log (debug-474700) H2
-        try:
-            payload = {
-                "sessionId": "474700",
-                "runId": "pre-fix",
-                "hypothesisId": "H2",
-                "location": "data_utils.py:load_h5",
-                "message": "checked existence of groups D and E",
-                "data": {
-                    "D_exists": D_exists,
-                    "E_exists": E_exists,
-                    "D_keys": D_keys,
-                    "signal_source": signal_source,
-                    "signal_exists": signal_exists,
-                },
-                "timestamp": int(time.time() * 1000),
-            }
-            with open(log_path, "a", encoding="utf-8") as lf:
-                lf.write(json.dumps(payload, ensure_ascii=False) + "\n")
-        except Exception:
-            pass
-        #endregion
-
-        #region agent log (debug-474700) H3
-        try:
-            payload = {
-                "sessionId": "474700",
-                "runId": "pre-fix",
-                "hypothesisId": "H3",
-                "location": "data_utils.py:load_h5",
-                "message": "checked existence of requested D signal and ratio metadata",
-                "data": {
-                    "signal_source": signal_source,
-                    "signal_exists": signal_exists,
-                    "ratio_exists": ratio_exists,
-                    "ratio_shape": ratio_shape,
-                },
-                "timestamp": int(time.time() * 1000),
-            }
-            with open(log_path, "a", encoding="utf-8") as lf:
-                lf.write(json.dumps(payload, ensure_ascii=False) + "\n")
-        except Exception:
-            pass
-        #endregion
-
-        # region agent log
-        try:
-            payload = {
-                "sessionId": "c83e8f",
-                "runId": "pre-fix",
-                "hypothesisId": "H1",
-                "location": "data_utils.py:load_h5",
-                "message": "inspect h5 top-level keys before reading requested D signal",
-                "data": {"h5_path": h5_path, "keys": list(f.keys())},
-                "timestamp": int(time.time() * 1000),
-            }
-            with open(os.path.join(log_dir, "debug-c83e8f.log"), "a", encoding="utf-8") as lf:
-                lf.write(json.dumps(payload, ensure_ascii=False) + "\n")
-        except Exception:
-            pass
-        # endregion
 
         signal_raw = None
         e_raw = None
@@ -201,43 +85,15 @@ def load_h5(h5_path: str, signal_source: str = DEFAULT_SIGNAL_SOURCE) -> Tuple[n
             if isinstance(signal_obj, h5py.Dataset):
                 signal_raw = signal_obj[()]
             else:
-                # observed structure:
-                # D_dsos_signal_dict/{source} is a Group where each numeric key (e.g. "0","1",...)
-                # stores one vector of length T.
                 signal_keys = list(signal_obj.keys())
                 signal_keys = sorted(signal_keys, key=lambda k: int(k))
                 vectors = [to_np(signal_obj[k][()]) for k in signal_keys]
                 signal_raw = np.stack(vectors, axis=0)  # (F, T)
-                print(
-                    f"[debug-474700] stacked {signal_source} group: "
-                    f"n_keys={len(signal_keys)}, signal_raw_shape={signal_raw.shape}"
-                )
-
-                try:
-                    payload = {
-                        "sessionId": "474700",
-                        "runId": "pre-fix",
-                        "hypothesisId": "H4_signal_stack_group",
-                        "location": "data_utils.py:load_h5",
-                        "message": "stacked signal vectors from D_dsos_signal_dict group",
-                        "data": {
-                            "signal_source": signal_source,
-                            "signal_keys_first_last": [str(signal_keys[0]), str(signal_keys[-1])] if signal_keys else [],
-                            "signal_raw_shape": tuple(signal_raw.shape),
-                        },
-                        "timestamp": int(time.time() * 1000),
-                    }
-                    with open(log_path, "a", encoding="utf-8") as lf:
-                        lf.write(json.dumps(payload, ensure_ascii=False) + "\n")
-                except Exception:
-                    pass
 
         ratio = ensure_time_major(signal_raw)
-        print(f"[debug-474700] {signal_source} ensured to time-major shape={ratio.shape}")
 
         # --- locate E ---
         if E_exists:
-            # 兼容旧格式：E 直接是长度为 T 的序列
             e_raw = to_np(f["E"][()]).reshape(-1)
         else:
             if "E_light_on_interval" not in f:
@@ -248,9 +104,6 @@ def load_h5(h5_path: str, signal_source: str = DEFAULT_SIGNAL_SOURCE) -> Tuple[n
             if intervals.ndim != 2 or intervals.shape[1] != 2:
                 raise ValueError(f"E_light_on_interval 期望 shape=(N,2)，实际 shape={intervals.shape}")
 
-            # observed structure:
-            # E_light_on_interval gives (start, end) bounds in the same index coordinate system
-            # as the ratio time axis.
             T = ratio.shape[0]
             times = np.arange(T, dtype=np.float32)
             e_raw = np.zeros(T, dtype=np.float32)
@@ -259,23 +112,6 @@ def load_h5(h5_path: str, signal_source: str = DEFAULT_SIGNAL_SOURCE) -> Tuple[n
                 e_f = float(e_end)
                 mask = (times >= s_f) & (times <= e_f)
                 e_raw[mask] = 1.0
-
-            print(f"[debug-474700] expanded E intervals to e_raw shape={e_raw.shape}, e_sum={float(e_raw.sum())}")
-
-            try:
-                payload = {
-                    "sessionId": "474700",
-                    "runId": "pre-fix",
-                    "hypothesisId": "H8_expand_E_intervals",
-                    "location": "data_utils.py:load_h5",
-                    "message": "expanded E_light_on_interval to binary time series",
-                    "data": {"intervals_shape": tuple(intervals.shape), "T": int(T), "e_sum": float(e_raw.sum())},
-                    "timestamp": int(time.time() * 1000),
-                }
-                with open(log_path, "a", encoding="utf-8") as lf:
-                    lf.write(json.dumps(payload, ensure_ascii=False) + "\n")
-            except Exception:
-                pass
 
         e = to_np(e_raw)
     e = e.reshape(-1)
@@ -379,6 +215,111 @@ def select_target(
     raise ValueError(f"未知 target_mode: {mode}")
 
 
+def compute_reward_signal(
+    states: np.ndarray,
+    target: np.ndarray,
+    action_mask: Optional[np.ndarray] = None,
+    horizon: int = DEFAULT_REWARD_HORIZON,
+    normalize: bool = False,
+    clip: float = 0.0,
+) -> Tuple[np.ndarray, Dict[str, float]]:
+    """
+    统一的距离改进奖励信号计算。
+
+    reward = d(t) - d(t + horizon)
+    即：当前状态到目标的距离减去 horizon 步后状态的距离。
+    距离减少（d_t < d_t3）→ 正奖励 = 状态在靠近目标。
+
+    Parameters
+    ----------
+    states : np.ndarray, shape (T, state_dim)
+        所有时间步的状态。
+    target : np.ndarray, shape (state_dim,)
+        目标状态向量。
+    action_mask : np.ndarray, optional, shape (T - horizon,)
+        二值掩码 (0/1)。若提供，奖励仅在 action_mask=1 时非零。
+        通常是实际记录的光刺激序列。
+    horizon : int
+        奖励视野，即向前看多少步计算距离改进。默认 DEFAULT_REWARD_HORIZON。
+    normalize : bool
+        若为 True，对奖励做 z-score 归一化（减均值除标准差）。
+        归一化使用 nanmean/nanstd，确保 NaN 不会污染统计量。
+    clip : float
+        若 > 0，对归一化后的奖励做 clip 到 [-clip, clip]。
+
+    Returns
+    -------
+    reward : np.ndarray, shape (T - horizon,)
+        奖励信号（可能含 NaN，表示无效状态对）。
+    stats : dict
+        包含 transitions、reward_mean、reward_std、reward_norm_mean、
+        reward_norm_std、start_index、end_index_exclusive 等统计量。
+        mean/std 使用 nanmean/nanstd 计算，忽略 NaN。
+    """
+    states = np.asarray(states, dtype=np.float32)
+    target = np.asarray(target, dtype=np.float32).reshape(-1)
+    horizon = int(horizon)
+    if horizon < 1:
+        raise ValueError(f"horizon must be >= 1, got {horizon}")
+
+    # 丢弃含 NaN 的前几帧
+    valid_mask = ~np.isnan(states).any(axis=1)
+    if not bool(valid_mask.any()):
+        raise ValueError("No finite states for reward computation.")
+    first_valid = int(np.argmax(valid_mask))
+    t = states.shape[0]
+    end = t - horizon
+
+    if end <= first_valid:
+        raise ValueError(
+            f"Not enough valid states for horizon={horizon}: "
+            f"first_valid={first_valid}, end={end}"
+        )
+
+    start = max(first_valid, 0)
+
+    # d(t) - d(t+horizon)
+    dist = lambda x: np.linalg.norm(x - target, axis=-1)
+    d_t = dist(states[start:end])
+    d_t3 = dist(states[start + horizon : end + horizon])
+    r = d_t - d_t3
+
+    if action_mask is not None:
+        a = np.asarray(action_mask, dtype=np.float32).reshape(-1)
+        if a.shape[0] == r.shape[0]:
+            pass
+        elif a.shape[0] >= end:
+            a = a[start:end]
+        else:
+            raise ValueError(
+                f"action_mask has incompatible length: len={a.shape[0]}, "
+                f"expected {r.shape[0]} or at least {end}"
+            )
+        r = r * a
+
+    # 使用 nanmean/nanstd，确保 NaN 不污染统计量
+    r_mean = float(np.nanmean(r))
+    r_std = float(np.nanstd(r) + 1e-8)
+    r_out = r.copy()
+
+    if normalize:
+        r_out = (r_out - r_mean) / r_std
+        if clip > 0:
+            r_out = np.clip(r_out, -clip, clip)
+
+    stats = {
+        "transitions": float(end - start),
+        "reward_mean": r_mean,
+        "reward_std": r_std,
+        "reward_norm_mean": float(np.nanmean(r_out)),
+        "reward_norm_std": float(np.nanstd(r_out)),
+        "start_index": float(start),
+        "end_index_exclusive": float(end),
+        "horizon": int(horizon),
+    }
+    return r_out, stats
+
+
 def build_offline_replay(
     states_t20: np.ndarray,
     e_t: np.ndarray,
@@ -388,53 +329,35 @@ def build_offline_replay(
     replay_size: int,
 ) -> Tuple[Replay, Dict[str, float]]:
     """基于离线轨迹构建经验回放，并完成 reward 归一化。"""
-    # 丢弃含 NaN 的前几帧
-    valid_mask = ~np.isnan(states_t20).any(axis=1)
-    first_valid = int(np.argmax(valid_mask))
     states = states_t20
-    t = states.shape[0]
-
-    # 需要 t+1 和 t+3 都存在
-    end = t - 4
-    start = max(first_valid, 0)
-
-    # 计算 distance(t) 与 distance(t+3)
-    def dist(x):
-        return np.linalg.norm(x - target, axis=-1)
-
-    d_t = dist(states[start:end])
-    d_t3 = dist(states[start + 3 : end + 3])
-    r = d_t - d_t3  # readme 定义
-
-    # 只在动作发生(=打光)时给 reward（否则 reward 与动作无关会学不动）
-    a = (e_t[start:end] > 0.5).astype(np.int64)
-    if reward_on_action_only:
-        r = r * a.astype(np.float32)
-
-    # reward 归一化缩放
-    r_mean = float(r.mean())
-    r_std = float(r.std() + 1e-8)
-    r_norm = (r - r_mean) / r_std
-    if reward_clip > 0:
-        r_norm = np.clip(r_norm, -reward_clip, reward_clip)
-
     state_dim = states.shape[1]
+
+    # 构建动作掩码：e_t > 0.5 → 1，否则 0
+    a_full = (np.asarray(e_t, dtype=np.float32).reshape(-1) > 0.5).astype(np.float32)
+
+    # 计算奖励信号（统一函数）
+    action_mask = a_full if reward_on_action_only else None
+    r_norm, stats = compute_reward_signal(
+        states,
+        target=np.asarray(target, dtype=np.float32).reshape(-1),
+        action_mask=action_mask,
+        normalize=True,
+        clip=reward_clip if reward_clip > 0 else 0.0,
+    )
+
+    # 重新获取有效的 start/end（compute_reward_signal 中已计算）
+    start = int(stats["start_index"])
+    end = int(stats["end_index_exclusive"])
+    n = int(stats["transitions"])
+
+    # 用原始未归一化的奖励（r_norm 已是归一化后的）构建 buffer
     buf = Replay(replay_size, state_dim)
-    n = end - start
     for i in range(n):
         si = states[start + i]
         spi = states[start + i + 1]
-        buf.add(si, int(a[i]), float(r_norm[i]), spi, False)
+        ai = int(a_full[start + i] > 0.5)
+        buf.add(si, ai, float(r_norm[i]), spi, False)
 
-    stats = {
-        "transitions": float(n),
-        "reward_mean": r_mean,
-        "reward_std": r_std,
-        "reward_norm_mean": float(r_norm.mean()),
-        "reward_norm_std": float(r_norm.std()),
-        "start_index": float(start),
-        "end_index_exclusive": float(end),
-    }
     return buf, stats
 
 

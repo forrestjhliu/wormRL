@@ -12,6 +12,10 @@ TARGET_MODE_CHOICES = ("mean_last", "from_index", "from_file")
 SIGNAL_SOURCE_CHOICES = ("green", "red", "ratio")
 DEFAULT_SIGNAL_SOURCE = "green"
 
+# 统一的目标熵常量 = ln(2) * 0.98 ≈ 0.68
+# DiscreteSACAgent、VectorizedSACEnsemble、TrainConfig 共用此值
+DEFAULT_TARGET_ENTROPY: float = 0.4
+
 
 def set_seed(seed: int) -> None:
     """Set random seed for numpy and torch."""
@@ -48,7 +52,7 @@ class TrainConfig:
     lr_critic: float = 3e-4
     lr_alpha: float = 3e-4
     hidden: int = 64
-    target_entropy: float = float(0.45)
+    target_entropy: float = DEFAULT_TARGET_ENTROPY
 
     reward_on_action_only: bool = True
     reward_clip: float = 5.0

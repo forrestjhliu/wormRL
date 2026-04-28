@@ -5,6 +5,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+try:
+    from .config import DEFAULT_TARGET_ENTROPY
+except ImportError:
+    from config import DEFAULT_TARGET_ENTROPY
+
 
 class MLP(nn.Module):
     """简单的两层 MLP，用于 Actor / Critic。"""
@@ -36,7 +41,7 @@ class DiscreteSACAgent:
         lr_alpha: float = 3e-4,
         gamma: float = 0.99,
         tau: float = 0.005,
-        target_entropy: float = -np.log(1.0 / 2.0) * 0.98,
+        target_entropy: float = DEFAULT_TARGET_ENTROPY,
         device: str = "cpu",
     ):
         self.device = torch.device(device)
@@ -312,7 +317,7 @@ class VectorizedSACEnsemble(nn.Module):
         lr_alpha: float = 3e-4,
         gamma: float = 0.99,
         tau: float = 0.005,
-        target_entropy: float = -np.log(0.5) * 0.98,
+        target_entropy: float = DEFAULT_TARGET_ENTROPY,
         device: str = "cpu",
     ):
         super().__init__()

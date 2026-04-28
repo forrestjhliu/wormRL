@@ -11,11 +11,11 @@ from tqdm import trange
 
 try:
     from .config import TrainConfig, add_train_args, set_seed, train_config_from_args
-    from .data_utils import build_offline_replay, build_states, load_h5, select_target
+    from .data_utils import build_offline_replay, build_states, compute_reward_signal, load_h5, select_target
     from .sac_agent import FastReplay, VectorizedSACEnsemble
 except ImportError:
     from config import TrainConfig, add_train_args, set_seed, train_config_from_args
-    from data_utils import build_offline_replay, build_states, load_h5, select_target
+    from data_utils import build_offline_replay, build_states, compute_reward_signal, load_h5, select_target
     from sac_agent import FastReplay, VectorizedSACEnsemble
 
 try:
@@ -108,46 +108,48 @@ def compute_convergence_metrics(
 
 
 def build_pseudo_reward_eval(states_t: np.ndarray, target: np.ndarray):
-    """Build a replay-aligned offline evaluation window for policy pseudo reward."""
+    """Build a replay-aligned offline evaluation window for policy pseudo reward.
+
+    奖励计算统一使用 data_utils.compute_reward_signal()。
+    修改 reward 逻辑（如 horizon、normalize 策略）只需改那一个地方。
+    """
     states = np.asarray(states_t, dtype=np.float32)
     target = np.asarray(target, dtype=np.float32).reshape(-1)
-    valid_mask = np.isfinite(states).all(axis=1)
-    if not bool(valid_mask.any()):
-        raise ValueError("No finite states for pseudo reward evaluation.")
 
-    start = int(np.argmax(valid_mask))
-    end = int(states.shape[0] - 4)
-    if end <= start:
-        raise ValueError(f"Not enough data for pseudo reward evaluation: start={start}, end={end}")
+    raw, stats = compute_reward_signal(
+        states,
+        target=target,
+        action_mask=None,
+        normalize=False,  # 不归一化，保留原始 reward 用于伪奖励评估
+        clip=0.0,
+    )
 
-    cur = states[start:end]
-    fut = states[start + 3 : end + 3]
-    pair_mask = np.isfinite(cur).all(axis=1) & np.isfinite(fut).all(axis=1)
-    if not bool(pair_mask.any()):
-        raise ValueError("No finite state pairs for pseudo reward evaluation.")
+    start = int(stats["start_index"])
+    end = int(stats["end_index_exclusive"])
+    horizon = int(stats["horizon"])
 
-    eval_states = cur[pair_mask].astype(np.float32)
-    future_states = fut[pair_mask].astype(np.float32)
-    indices = np.arange(start, end, dtype=np.int64)[pair_mask]
+    # 过滤掉 NaN 奖励对应的无效状态对（保持原有行为）
+    valid_pairs = ~np.isnan(raw)
+    eval_states = states[start:end][valid_pairs].astype(np.float32)
+    future_states = states[start + horizon : end + horizon][valid_pairs].astype(np.float32)
+    indices = np.arange(start, end, dtype=np.int64)[valid_pairs]
+    raw_valid = raw[valid_pairs]
 
-    d_t = np.linalg.norm(eval_states - target, axis=-1)
-    d_t3 = np.linalg.norm(future_states - target, axis=-1)
-    raw = (d_t - d_t3).astype(np.float32)
-    raw_mean = float(raw.mean())
-    centered = (raw - raw_mean).astype(np.float32)
+    raw_mean = float(np.nanmean(raw_valid))
+    centered = (raw_valid - raw_mean).astype(np.float32)
 
     return {
         "states": eval_states,
         "indices": indices,
-        "raw": raw,
+        "raw": raw_valid,
         "centered": centered,
         "start_index": int(start),
         "end_index_exclusive": int(end),
         "eval_steps": int(eval_states.shape[0]),
         "raw_mean": raw_mean,
-        "raw_std": float(raw.std()),
-        "raw_positive_ratio": float((raw > 0).mean()),
-        "raw_sum": float(raw.sum()),
+        "raw_std": float(np.nanstd(raw_valid)),
+        "raw_positive_ratio": float((raw_valid > 0).mean()),
+        "raw_sum": float(np.nansum(raw_valid)),
     }
 
 
