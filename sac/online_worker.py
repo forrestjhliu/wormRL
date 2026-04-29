@@ -100,6 +100,7 @@ def run_online_workflow(
     denoise_savgol_polyorder: int = 3,
     # real mode
     max_frames: int = 0,
+    labjack_enabled: bool = False,
 ) -> Dict[str, Any]:
     """在线推理工作流。
 
@@ -217,6 +218,7 @@ def run_online_workflow(
             action_threshold=action_threshold,
             zmq_host=zmq_host,
             zmq_port=zmq_port,
+            labjack_enabled=labjack_enabled,
         )
     else:
         result = _run_real_inference(
@@ -226,6 +228,7 @@ def run_online_workflow(
             zmq_host=zmq_host,
             zmq_port=zmq_port,
             max_frames=max_frames,
+            labjack_enabled=labjack_enabled,
         )
 
     result["mode"] = mode
@@ -246,6 +249,7 @@ def _run_dummy_inference(
     action_threshold: float,
     zmq_host: str,
     zmq_port: int,
+    labjack_enabled: bool = False,
 ) -> Dict[str, Any]:
     """Dummy 模式: 将测试集发布到 ZMQ, 同时订阅推理, 对比 ground truth。
 
@@ -273,6 +277,7 @@ def _run_dummy_inference(
         expected_frames=len(test_messages),
         timeout_extra_sec=10,
         verbose=True,
+        labjack_enabled=labjack_enabled,
     )
 
     publisher_proc.join(timeout=5)
@@ -323,10 +328,11 @@ def _run_real_inference(
     zmq_host: str,
     zmq_port: int,
     max_frames: int,
+    labjack_enabled: bool = False,
 ) -> Dict[str, Any]:
     """Real 模式: 订阅外部 ZMQ, 无限循环推理直到 max_frames。"""
     print(f"[real] Connecting to ZMQ PUB at tcp://{zmq_host}:{zmq_port} ...")
-    print(f"[real] max_frames={'∞' if max_frames <= 0 else max_frames}")
+    print(f"[real] max_frames={'∞' if max_frames <= 0 else max_frames}, labjack={labjack_enabled}")
 
     actions = _subscribe_and_infer(
         agents=agents, projector=projector,
@@ -335,6 +341,7 @@ def _run_real_inference(
         expected_frames=max_frames if max_frames > 0 else None,
         timeout_extra_sec=None if max_frames <= 0 else 10,
         verbose=True,
+        labjack_enabled=labjack_enabled,
     )
 
     return {"num_actions": len(actions), "action1_count": int(sum(1 for a in actions if a == 1)),
@@ -378,6 +385,7 @@ def _subscribe_and_infer(
     expected_frames: Optional[int] = None,
     timeout_extra_sec: float = 10,
     verbose: bool = False,
+    labjack_enabled: bool = False,
 ) -> List[int]:
     """ZMQ SUB 循环: 逐帧接收 → OnlineFeatureProjector → ensemble 投票。
 
@@ -385,10 +393,19 @@ def _subscribe_and_infer(
         expected_frames: 期望接收的帧数 (None=无限)
         timeout_extra_sec: 接收完最后一帧后额外等待的超时秒数
         verbose: 是否打印每帧结果
+        labjack_enabled: 是否在 action=1 时通过 LabJack 发送光刺激命令
 
     Returns:
         actions: 每帧的预测动作列表 (-1 表示 state 未就绪, 0=off, 1=on)
     """
+    # ---- LabJack 光刺激输出 (仅 real 模式) ----
+    labjack_sender = None
+    if labjack_enabled:
+        from utils.send_labjack_protocol import LabJackProtocolSender
+        labjack_sender = LabJackProtocolSender()
+        labjack_sender.connect()
+        print(f"[subscriber] LabJack output enabled → {labjack_sender.endpoint}")
+
     ctx = zmq.Context.instance()
     sock = ctx.socket(zmq.SUB)
     sock.setsockopt_string(zmq.SUBSCRIBE, "")
@@ -396,11 +413,9 @@ def _subscribe_and_infer(
 
     # 为期望帧数估算超时
     if expected_frames:
-        # ~30 FPS + 额外缓冲
         timeout_ms = int(expected_frames * 40 + timeout_extra_sec * 1000)
         sock.setsockopt(zmq.RCVTIMEO, timeout_ms)
     else:
-        # 无限模式: 每帧等待 2 秒
         sock.setsockopt(zmq.RCVTIMEO, 2000)
 
     actions: List[int] = []
@@ -437,6 +452,14 @@ def _subscribe_and_infer(
 
         actions.append(action)
 
+        # LabJack 输出: 每个 action=1 独立发送指令
+        if labjack_sender is not None and action == 1:
+            labjack_sender.send_operations([
+                labjack_sender.make_operation(1000, [0, 0, 0, 0, 0, 0, 0, 1]),
+                labjack_sender.make_operation(0, [0, 0, 0, 0, 0, 0, 0, 0]),
+            ])
+            print(f"[subscriber] frame={frame_count:5d}  >>> LIGHT ON (channel 7, 1000ms) <<<")
+
         if verbose and state is not None:
             print(f"[subscriber] frame={frame_count:5d}  "
                   f"p(light)={p_action1:.4f}  action={action}  "
@@ -448,6 +471,8 @@ def _subscribe_and_infer(
                   f"action1_ratio={sum(1 for a in actions if a == 1) / max(1, len(actions)):.3f}")
 
     sock.close()
+    if labjack_sender is not None:
+        labjack_sender.close()
     print(f"[subscriber] Done. {frame_count} frames, {state_ready_count} state-ready, "
           f"action1_count={sum(1 for a in actions if a == 1)}")
     return actions
