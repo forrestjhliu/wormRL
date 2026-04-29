@@ -1,4 +1,6 @@
-from typing import Dict, Optional, Tuple
+from collections import deque
+from pathlib import Path
+from typing import Any, Deque, Dict, List, Optional, Tuple
 
 import h5py
 import numpy as np
@@ -10,6 +12,16 @@ try:
 except ImportError:
     from config import DEFAULT_SIGNAL_SOURCE, SIGNAL_SOURCE_CHOICES
     from sac_agent import Replay
+
+try:
+    from utils.filter import batch_denoise_median_sg
+except ImportError:
+    import sys as _sys
+    from pathlib import Path as _Path
+    _project_root = str(_Path(__file__).resolve().parents[1])
+    if _project_root not in _sys.path:
+        _sys.path.insert(0, _project_root)
+    from utils.filter import batch_denoise_median_sg
 
 DEFAULT_REWARD_HORIZON = 3
 
@@ -428,3 +440,187 @@ def load_h5_data_loader(f, signal_source: str = DEFAULT_SIGNAL_SOURCE) -> Tuple[
         f"dropped_rows={dropped_rows}, skipped_time_rows={skipped_time_rows}"
     )
     return signal, e
+
+
+# ---- 在线特征投影 ----
+
+def load_offline_neuron_ids(train_h5_path: str, signal_source: str = DEFAULT_SIGNAL_SOURCE) -> np.ndarray:
+    """从训练 H5 重建离线神经元 ID 顺序: sorted(unique(valid ids))。"""
+    if not Path(train_h5_path).exists():
+        raise FileNotFoundError(f"train h5 not found: {train_h5_path}")
+    if signal_source not in SIGNAL_SOURCE_CHOICES:
+        raise ValueError(f"signal_source must be one of {SIGNAL_SOURCE_CHOICES}, got {signal_source!r}")
+
+    table_key = f"data_loader/dataframes/{signal_source}/ori_dataframe/table"
+    with h5py.File(train_h5_path, "r") as h5f:
+        if table_key not in h5f:
+            raise KeyError(f"missing key in train h5: {table_key}")
+        table = h5f[table_key][:]
+
+    ids_raw = np.asarray(table["id"], dtype=np.float64)
+    valid = np.isfinite(ids_raw) & np.isclose(ids_raw, np.round(ids_raw)) & (ids_raw >= 0)
+    ids = np.round(ids_raw[valid]).astype(np.int64)
+    unique_ids = np.unique(ids)
+    if unique_ids.size <= 0:
+        raise ValueError(f"no valid neuron ids from train h5 source={signal_source}")
+    return unique_ids
+
+
+class OnlineFeatureProjector:
+    """将在线 ZMQ 帧 (id-indexed sparse vector) 对齐到离线 PCA 特征空间。
+
+    按神经元 ID 匹配 (非位置索引), 缺失 ID 按 fill_policy 填充,
+    滚动缓冲区批量降噪, PCA 投影并帧堆叠得到 state。
+    """
+
+    def __init__(
+        self,
+        offline_neuron_ids: np.ndarray,
+        pca_components: np.ndarray,
+        pca_mean: np.ndarray,
+        stack_frames: int,
+        channel_index: int = 0,
+        fill_policy: str = "carry",
+        denoise_enabled: bool = True,
+        denoise_median_kernel: int = 7,
+        denoise_savgol_window: int = 11,
+        denoise_savgol_polyorder: int = 3,
+    ) -> None:
+        self.offline_neuron_ids = np.asarray(offline_neuron_ids, dtype=np.int64).reshape(-1)
+        self.id_to_col = {int(nid): idx for idx, nid in enumerate(self.offline_neuron_ids.tolist())}
+
+        self.pca_components = np.asarray(pca_components, dtype=np.float32)
+        self.pca_mean = np.asarray(pca_mean, dtype=np.float32).reshape(-1)
+        self.stack_frames = int(stack_frames)
+        self.channel_index = int(channel_index)
+        self.fill_policy = str(fill_policy)
+
+        self.feature_dim = int(self.pca_mean.shape[0])
+        if self.offline_neuron_ids.shape[0] != self.feature_dim:
+            raise ValueError(
+                "offline neuron id count and PCA feature dim mismatch: "
+                f"{self.offline_neuron_ids.shape[0]} vs {self.feature_dim}"
+            )
+        if self.pca_components.ndim != 2 or self.pca_components.shape[1] != self.feature_dim:
+            raise ValueError(
+                "invalid pca_components shape, expected [pca_dim, feature_dim], got "
+                f"{self.pca_components.shape}"
+            )
+
+        self.last_feature = self.pca_mean.copy()
+        self.z_history: Deque[np.ndarray] = deque(maxlen=self.stack_frames)
+
+        self.denoise_enabled = bool(denoise_enabled)
+        if self.denoise_enabled:
+            self._denoise_k = int(denoise_median_kernel)
+            self._denoise_sg = int(denoise_savgol_window)
+            self._denoise_poly = int(denoise_savgol_polyorder)
+            self._denoise_max_len = max(self._denoise_sg, self._denoise_k) + 20
+            self._denoise_buffer: List[np.ndarray] = []
+        else:
+            self._denoise_buffer = None
+
+    def _fill_missing(self, values: np.ndarray) -> np.ndarray:
+        filled = values.copy()
+        missing = ~np.isfinite(filled)
+
+        if self.fill_policy == "mean":
+            filled[missing] = self.pca_mean[missing]
+        elif self.fill_policy == "zero":
+            filled[missing] = 0.0
+        else:
+            carry_values = self.last_feature
+            replace = carry_values.copy()
+            replace[~np.isfinite(replace)] = self.pca_mean[~np.isfinite(replace)]
+            filled[missing] = replace[missing]
+        return filled
+
+    def _batch_denoise(self, feature: np.ndarray) -> np.ndarray:
+        """滚动缓冲区批量降噪。
+
+        新帧加入缓冲区 → 全缓冲区做 Median+SG 滤波。
+        返回整个降噪后的矩阵 [n, F] (n≥3), 或原始帧 (n<3, ndim=1)。
+        调用方必须用返回的降噪值重建 z_history, 因为历史帧也被滤波修正了。
+        """
+        self._denoise_buffer.append(feature.copy())
+        if len(self._denoise_buffer) > self._denoise_max_len * 2:
+            self._denoise_buffer = self._denoise_buffer[-self._denoise_max_len:]
+
+        n = len(self._denoise_buffer)
+        if n < 3:
+            return feature  # 1D, 未降噪
+
+        raw = np.stack(self._denoise_buffer, axis=0)
+        denoised = batch_denoise_median_sg(
+            raw,
+            median_kernel=self._denoise_k,
+            savgol_window=self._denoise_sg,
+            savgol_polyorder=self._denoise_poly,
+        )
+        return denoised  # [n, F], n≥3
+
+    def frame_to_state(self, message: dict) -> Tuple[Optional[np.ndarray], Dict[str, float]]:
+        fluorescence = np.asarray(message.get("fluorescence"))
+        online_ids = np.asarray(message.get("neuron_pred_ids")).reshape(-1)
+        if fluorescence.ndim < 2:
+            raise ValueError(f"unexpected fluorescence shape: {fluorescence.shape}")
+        if self.channel_index < 0 or self.channel_index >= fluorescence.shape[1]:
+            raise ValueError(
+                f"channel_index out of range: {self.channel_index}, "
+                f"available=[0,{fluorescence.shape[1] - 1}]"
+            )
+        if fluorescence.shape[0] != online_ids.shape[0]:
+            raise ValueError(
+                "fluorescence row count and neuron id count mismatch: "
+                f"{fluorescence.shape[0]} vs {online_ids.shape[0]}"
+            )
+
+        feature = np.full((self.feature_dim,), np.nan, dtype=np.float32)
+        matched = 0
+        for row_idx in range(online_ids.shape[0]):
+            neuron_id = int(online_ids[row_idx])
+            col_idx = self.id_to_col.get(neuron_id, None)
+            if col_idx is None:
+                continue
+            value = float(fluorescence[row_idx, self.channel_index])
+            if np.isfinite(value):
+                feature[col_idx] = value
+                matched += 1
+
+        feature = self._fill_missing(feature)
+        self.last_feature = feature
+
+        if self.denoise_enabled:
+            denoised_all = self._batch_denoise(feature)  # [n, F] or 1D
+            if denoised_all.ndim == 2:
+                # 降噪修正了缓冲区中所有历史帧, 用最后 stack_frames 帧的
+                # 降噪修正值重新 PCA 投影, 重建 z_history
+                n_z = min(self.stack_frames, denoised_all.shape[0])
+                self.z_history.clear()
+                for i in range(n_z):
+                    idx = denoised_all.shape[0] - n_z + i
+                    z = np.matmul(
+                        denoised_all[idx] - self.pca_mean, self.pca_components.T
+                    ).astype(np.float32)
+                    self.z_history.append(z)
+            else:
+                # 缓冲区不足3帧, 未降噪, 直接投影当前帧
+                z = np.matmul(feature - self.pca_mean, self.pca_components.T).astype(np.float32)
+                self.z_history.append(z)
+        else:
+            z = np.matmul(feature - self.pca_mean, self.pca_components.T).astype(np.float32)
+            self.z_history.append(z)
+
+        ready = len(self.z_history) >= self.stack_frames
+        state = None
+        if ready:
+            state = np.concatenate(list(self.z_history), axis=0).astype(np.float32)
+
+        stats = {
+            "matched_offline_neurons": float(matched),
+            "offline_neuron_count": float(self.feature_dim),
+            "online_neuron_count": float(online_ids.shape[0]),
+            "coverage_ratio": float(matched / max(1, self.feature_dim)),
+            "state_ready": float(1 if ready else 0),
+        }
+        return state, stats

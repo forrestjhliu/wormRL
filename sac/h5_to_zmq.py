@@ -17,31 +17,17 @@ except Exception:
     zmq = None
 
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
 VALID_SOURCES = ('red', 'green', 'ratio')
 
 
-
-def resolve_input_path(path: Path, label: str) -> Path:
-    raw = Path(path)
-    candidates: List[Path] = []
-    if raw.is_absolute():
-        candidates.append(raw)
-    else:
-        candidates.append(raw)
-        candidates.append(PROJECT_ROOT / raw)
-    for candidate in candidates:
-        if candidate.exists():
-            return candidate.resolve()
-    tried = ", ".join(str(candidate) for candidate in candidates)
-    raise FileNotFoundError(f"{label} not found: {path}. tried: {tried}")
-
-
-def resolve_output_path(path: Path) -> Path:
-    raw = Path(path)
-    if raw.is_absolute():
-        return raw
-    return (PROJECT_ROOT / raw).resolve()
+try:
+    from utils.path_utils import ensure_parent, resolve_input_path, resolve_output_path
+except ImportError:
+    import sys as _sys
+    _root = str(Path(__file__).resolve().parents[1])
+    if _root not in _sys.path:
+        _sys.path.insert(0, _root)
+    from utils.path_utils import ensure_parent, resolve_input_path, resolve_output_path
 
 
 def parse_output_sources(raw: str) -> Tuple[str, str, str]:
@@ -175,7 +161,7 @@ def build_messages(
 
 
 def save_pickle_stream(messages: Sequence[dict], output_pkl: Path) -> None:
-    output_pkl.parent.mkdir(parents=True, exist_ok=True)
+    ensure_parent(output_pkl)
     with output_pkl.open("wb") as writer:
         for message in messages:
             pickle.dump(message, writer, protocol=pickle.HIGHEST_PROTOCOL)
