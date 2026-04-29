@@ -1,0 +1,467 @@
+"""在线推理 Worker: 训练 SAC 后订阅 ZMQ PUB 逐帧推理。
+
+两种模式:
+  dummy — 70% 训练, 30% 自发布 ZMQ, 对比 ground truth
+  real  — 100% 训练, 订阅外部 ZMQ, 无限循环输出动作
+"""
+
+import json
+import time
+import multiprocessing as mp
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import h5py
+import numpy as np
+import zmq
+
+# ---- sac-package imports ----
+try:
+    from .config import DEFAULT_SIGNAL_SOURCE, SIGNAL_SOURCE_CHOICES, TrainConfig
+    from .data_utils import OnlineFeatureProjector, load_offline_neuron_ids
+    from .mainline_replay import (
+        compute_binary_metrics,
+        ensemble_action,
+        generate_messages_from_h5,
+        load_ensemble_agents,
+        load_light_labels_for_frame_times,
+    )
+    from .train_sac import resolve_device, train_sac_from_arrays
+except ImportError:
+    from config import DEFAULT_SIGNAL_SOURCE, SIGNAL_SOURCE_CHOICES, TrainConfig
+    from data_utils import OnlineFeatureProjector, load_offline_neuron_ids
+    from mainline_replay import (
+        compute_binary_metrics,
+        ensemble_action,
+        generate_messages_from_h5,
+        load_ensemble_agents,
+        load_light_labels_for_frame_times,
+    )
+    from train_sac import resolve_device, train_sac_from_arrays
+
+# ---- utils imports ----
+try:
+    from utils.filter import batch_denoise_median_sg
+    from utils.path_utils import ensure_parent, resolve_input_path, resolve_output_path
+except ImportError:
+    import sys as _sys
+    _root = str(Path(__file__).resolve().parents[1])
+    if _root not in _sys.path:
+        _sys.path.insert(0, _root)
+    from utils.filter import batch_denoise_median_sg
+    from utils.path_utils import ensure_parent, resolve_input_path, resolve_output_path
+
+
+# ============================================================
+# 主入口
+# ============================================================
+
+def run_online_workflow(
+    h5_path: Path,
+    out_dir: Path,
+    *,
+    mode: str = "dummy",
+    zmq_host: str = "127.0.0.1",
+    zmq_port: int = 33091,
+    # data / split
+    signal_source: str = DEFAULT_SIGNAL_SOURCE,
+    split_ratio: float = 0.70,
+    limit_frames: int = 0,
+    # training
+    device: str = "auto",
+    seed: int = 0,
+    pca_dim: int = 6,
+    stack_frames: int = 5,
+    updates: int = 16000,
+    batch_size: int = 128,
+    warmup_samples: int = 1024,
+    replay_size: int = 200000,
+    ensemble_n: int = 20,
+    eval_every: int = 500,
+    hidden: int = 64,
+    gamma: float = 0.99,
+    tau: float = 0.005,
+    lr_actor: float = 3e-4,
+    lr_critic: float = 3e-4,
+    lr_alpha: float = 3e-4,
+    target_entropy: float = 0.45,
+    reward_on_action_only: bool = True,
+    reward_clip: float = 5.0,
+    target_mode: str = "mean_last",
+    target_index: Optional[int] = None,
+    target_file: Optional[str] = None,
+    # inference
+    action_threshold: float = 0.5,
+    fill_policy: str = "carry",
+    channel_index: int = 0,
+    denoise_enabled: bool = True,
+    denoise_median_kernel: int = 7,
+    denoise_savgol_window: int = 11,
+    denoise_savgol_polyorder: int = 3,
+    # real mode
+    max_frames: int = 0,
+) -> Dict[str, Any]:
+    """在线推理工作流。
+
+    Args:
+        h5_path: 训练用 H5 文件
+        out_dir: 输出目录 (checkpoints, PCA, 结果)
+        mode: "dummy" — 自发布+订阅+评估 | "real" — 订阅外部 ZMQ
+        zmq_host / zmq_port: ZMQ PUB 地址
+        split_ratio: dummy 模式训练占比 (default 0.70)
+        limit_frames: 限制 H5 总帧数 (0=全部)
+        max_frames: real 模式最大推理帧数 (0=无限)
+
+    训练参数: 同 train_sac_from_arrays
+    推理参数: 同 OnlineFeatureProjector + ensemble_action
+    """
+    if mode not in ("dummy", "real"):
+        raise ValueError(f"mode must be 'dummy' or 'real', got {mode!r}")
+
+    device = resolve_device(device)
+    h5_path = resolve_input_path(h5_path, "h5")
+    out_dir = resolve_output_path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # ---- 1. 生成 ZMQ 消息 + 构建特征矩阵 (训练与推理共用同一 channel) ----
+    print(f"[online] Loading H5: {h5_path}")
+    # 与 run_train_zmq_split 完全一致: H5 → ZMQ 消息 → 特征矩阵 → 降噪 → 训练
+    from sac.mainline_replay import messages_to_feature_matrix
+    all_messages, _ = generate_messages_from_h5(
+        h5_path=h5_path, signal_source=signal_source,
+        signal_field="all_raw_signals", output_channel_sources="red,green,ratio",
+        fill_missing="nan", limit_frames=limit_frames,
+    )
+    frame_times = np.asarray([float(m.get("frame_time", np.nan)) for m in all_messages], dtype=np.float32)
+    light, _ = load_light_labels_for_frame_times(h5_path, frame_times)
+    if limit_frames > 0:
+        light = light[:limit_frames]
+
+    # 特征矩阵: channel_index 决定了用 fluorescence 的哪一列
+    features, neuron_ids, _ = messages_to_feature_matrix(all_messages, channel_index=int(channel_index))
+    print(f"[online] feature matrix: {features.shape}, light_on={int(light.sum())}, channel={channel_index}")
+    np.save(out_dir / "neuron_ids.npy", neuron_ids.astype(np.int64))
+
+    # ---- 2. 训练准备 ----
+    total_frames = len(features)
+    if mode == "dummy":
+        split_idx = int(np.floor(total_frames * split_ratio))
+        train_features = features[:split_idx]
+        train_light = light[:split_idx]
+        test_light = light[split_idx:]
+        test_messages = all_messages[split_idx:]
+        print(f"[online] dummy split: train={len(train_features)}, test={len(test_light)}")
+    else:
+        split_idx = total_frames
+        train_features = features
+        train_light = light
+        test_light = None
+        test_messages = None
+        print(f"[online] real mode: train on all {len(train_features)} frames")
+
+    # 训练前全量降噪 (与 run_train_zmq_split 一致)
+    if denoise_enabled:
+        print(f"[online] denoising train features …")
+        train_features = batch_denoise_median_sg(
+            train_features.copy(),
+            median_kernel=denoise_median_kernel,
+            savgol_window=denoise_savgol_window,
+            savgol_polyorder=denoise_savgol_polyorder,
+        )
+
+    # ---- 3. 训练 SAC ----
+    cfg = TrainConfig(
+        h5_path=str(h5_path), signal_source=signal_source, out_dir=str(out_dir),
+        device=device, seed=int(seed), pca_dim=int(pca_dim),
+        stack_frames=int(stack_frames), gamma=float(gamma), tau=float(tau),
+        batch_size=int(batch_size), updates=int(updates),
+        warmup_samples=int(warmup_samples), replay_size=int(replay_size),
+        lr_actor=float(lr_actor), lr_critic=float(lr_critic), lr_alpha=float(lr_alpha),
+        hidden=int(hidden), target_entropy=float(target_entropy),
+        reward_on_action_only=bool(reward_on_action_only), reward_clip=float(reward_clip),
+        ensemble_n=int(ensemble_n), eval_every=int(eval_every),
+        target_mode=str(target_mode), target_index=target_index, target_file=target_file,
+        denoise_enabled=False,
+    )
+    print(f"[online] Training SAC ensemble ({ensemble_n} agents, {updates} steps, device={device})...")
+    train_result = train_sac_from_arrays(train_features, train_light, cfg)
+    print(f"[online] Training done. Ensemble summary: {json.dumps(train_result['ensemble_summary'], indent=2)}")
+
+    # ---- 4. 重载 checkpoint + 构建 OnlineFeatureProjector ----
+    agents, agent_meta = load_ensemble_agents(out_dir, ensemble_n, device)
+    offline_ids = load_offline_neuron_ids(str(h5_path), signal_source=signal_source)
+    pca_components = np.load(out_dir / "pca_components.npy").astype(np.float32)
+    pca_mean = np.load(out_dir / "pca_mean.npy").astype(np.float32).reshape(-1)
+
+    projector = OnlineFeatureProjector(
+        offline_neuron_ids=offline_ids,
+        pca_components=pca_components,
+        pca_mean=pca_mean,
+        stack_frames=int(agent_meta["stack_frames"]),
+        channel_index=channel_index,
+        fill_policy=fill_policy,
+        denoise_enabled=denoise_enabled,
+        denoise_median_kernel=denoise_median_kernel,
+        denoise_savgol_window=denoise_savgol_window,
+        denoise_savgol_polyorder=denoise_savgol_polyorder,
+    )
+
+    # ---- 5. 在线推理 ----
+    if mode == "dummy":
+        result = _run_dummy_inference(
+            out_dir=out_dir,
+            test_messages=test_messages,
+            test_light=test_light,
+            agents=agents,
+            projector=projector,
+            action_threshold=action_threshold,
+            zmq_host=zmq_host,
+            zmq_port=zmq_port,
+        )
+    else:
+        result = _run_real_inference(
+            agents=agents,
+            projector=projector,
+            action_threshold=action_threshold,
+            zmq_host=zmq_host,
+            zmq_port=zmq_port,
+            max_frames=max_frames,
+        )
+
+    result["mode"] = mode
+    result["out_dir"] = str(out_dir)
+    return result
+
+
+# ============================================================
+# Dummy mode: 自发布 + 订阅 + 评估
+# ============================================================
+
+def _run_dummy_inference(
+    out_dir: Path,
+    test_messages: List[dict],
+    test_light: np.ndarray,
+    agents: List[Any],
+    projector: OnlineFeatureProjector,
+    action_threshold: float,
+    zmq_host: str,
+    zmq_port: int,
+) -> Dict[str, Any]:
+    """Dummy 模式: 将测试集发布到 ZMQ, 同时订阅推理, 对比 ground truth。
+
+    test_messages 由调用方预先从同一批 ZMQ 消息中切分好,
+    保证训练和推理使用完全一致的数据源。
+    """
+    print(f"[dummy] Test messages to publish: {len(test_messages)}")
+
+    # ---- 启动发布进程 ----
+    print(f"[dummy] Starting ZMQ publisher on tcp://{zmq_host}:{zmq_port} ...")
+    publisher_proc = mp.Process(
+        target=_publish_zmq_process,
+        args=(test_messages, zmq_host, zmq_port),
+        name="zmq-publisher",
+    )
+    publisher_proc.start()
+    time.sleep(1.5)  # 等待 publisher 绑定 + subscriber 连接
+
+    # ---- 订阅推理 ----
+    print(f"[dummy] Starting ZMQ subscriber...")
+    predictions = _subscribe_and_infer(
+        agents=agents, projector=projector,
+        action_threshold=action_threshold,
+        zmq_host=zmq_host, zmq_port=zmq_port,
+        expected_frames=len(test_messages),
+        timeout_extra_sec=10,
+        verbose=True,
+    )
+
+    publisher_proc.join(timeout=5)
+    if publisher_proc.is_alive():
+        publisher_proc.terminate()
+        publisher_proc.join()
+
+    # ---- 评估 ----
+    n = min(len(predictions), len(test_light))
+    pred = np.array(predictions[:n], dtype=np.float32)
+    truth = test_light[:n]
+
+    # 跳过投影器预热帧 (首 stack_frames-1 帧无 state)
+    valid_mask = np.array([p >= 0 for p in predictions[:n]])
+    if valid_mask.any():
+        metrics = compute_binary_metrics(pred[valid_mask] > 0.5, truth[valid_mask])
+    else:
+        metrics = {"accuracy": None, "precision": None, "recall": None, "f1": None}
+
+    metrics["test_frames"] = n
+    metrics["valid_predictions"] = int(valid_mask.sum())
+    metrics["pred_action1_ratio"] = float((pred[valid_mask] > 0.5).mean()) if valid_mask.any() else 0.0
+    metrics["truth_action1_ratio"] = float(truth.mean())
+
+    print(f"[dummy] Evaluation: acc={metrics.get('accuracy', 'N/A')}, "
+          f"prec={metrics.get('precision', 'N/A')}, "
+          f"rec={metrics.get('recall', 'N/A')}, "
+          f"f1={metrics.get('f1', 'N/A')}")
+
+    # 保存
+    result = {"predictions": [int(p) for p in predictions], "evaluation": metrics}
+    result_path = out_dir / "online_dummy_result.json"
+    ensure_parent(result_path)
+    with result_path.open("w", encoding="utf-8") as f:
+        json.dump(result, f, ensure_ascii=False, indent=2)
+    print(f"[dummy] Result saved to {result_path}")
+    return result
+
+
+# ============================================================
+# Real mode: 订阅外部 ZMQ, 无限循环
+# ============================================================
+
+def _run_real_inference(
+    agents: List[Any],
+    projector: OnlineFeatureProjector,
+    action_threshold: float,
+    zmq_host: str,
+    zmq_port: int,
+    max_frames: int,
+) -> Dict[str, Any]:
+    """Real 模式: 订阅外部 ZMQ, 无限循环推理直到 max_frames。"""
+    print(f"[real] Connecting to ZMQ PUB at tcp://{zmq_host}:{zmq_port} ...")
+    print(f"[real] max_frames={'∞' if max_frames <= 0 else max_frames}")
+
+    actions = _subscribe_and_infer(
+        agents=agents, projector=projector,
+        action_threshold=action_threshold,
+        zmq_host=zmq_host, zmq_port=zmq_port,
+        expected_frames=max_frames if max_frames > 0 else None,
+        timeout_extra_sec=None if max_frames <= 0 else 10,
+        verbose=True,
+    )
+
+    return {"num_actions": len(actions), "action1_count": int(sum(1 for a in actions if a == 1)),
+            "actions": actions}
+
+
+# ============================================================
+# ZMQ 发布进程 (dummy mode)
+# ============================================================
+
+def _publish_zmq_process(messages: List[dict], host: str, port: int) -> None:
+    """子进程入口: 逐条发布 ZMQ 消息, 发完后发一条 None 作为结束信号。"""
+    ctx = zmq.Context.instance()
+    sock = ctx.socket(zmq.PUB)
+    sock.bind(f"tcp://{host}:{port}")
+    time.sleep(1.0)  # 等待订阅者连接 (ZMQ slow-joiner)
+
+    for i, msg in enumerate(messages):
+        sock.send_pyobj(msg)
+        if i % 100 == 0:
+            print(f"[publisher] sent {i + 1}/{len(messages)}")
+        time.sleep(0.033)  # ~30 FPS
+
+    # 发送结束信号
+    sock.send_pyobj(None)
+    time.sleep(0.5)
+    sock.close()
+    print(f"[publisher] Done. Sent {len(messages)} messages.")
+
+
+# ============================================================
+# ZMQ 订阅推理循环
+# ============================================================
+
+def _subscribe_and_infer(
+    agents: List[Any],
+    projector: OnlineFeatureProjector,
+    action_threshold: float,
+    zmq_host: str,
+    zmq_port: int,
+    expected_frames: Optional[int] = None,
+    timeout_extra_sec: float = 10,
+    verbose: bool = False,
+) -> List[int]:
+    """ZMQ SUB 循环: 逐帧接收 → OnlineFeatureProjector → ensemble 投票。
+
+    Args:
+        expected_frames: 期望接收的帧数 (None=无限)
+        timeout_extra_sec: 接收完最后一帧后额外等待的超时秒数
+        verbose: 是否打印每帧结果
+
+    Returns:
+        actions: 每帧的预测动作列表 (-1 表示 state 未就绪, 0=off, 1=on)
+    """
+    ctx = zmq.Context.instance()
+    sock = ctx.socket(zmq.SUB)
+    sock.setsockopt_string(zmq.SUBSCRIBE, "")
+    sock.connect(f"tcp://{zmq_host}:{zmq_port}")
+
+    # 为期望帧数估算超时
+    if expected_frames:
+        # ~30 FPS + 额外缓冲
+        timeout_ms = int(expected_frames * 40 + timeout_extra_sec * 1000)
+        sock.setsockopt(zmq.RCVTIMEO, timeout_ms)
+    else:
+        # 无限模式: 每帧等待 2 秒
+        sock.setsockopt(zmq.RCVTIMEO, 2000)
+
+    actions: List[int] = []
+    frame_count = 0
+    state_ready_count = 0
+
+    print(f"[subscriber] Listening on tcp://{zmq_host}:{zmq_port} ...")
+    while True:
+        if expected_frames and frame_count >= expected_frames:
+            break
+
+        try:
+            msg = sock.recv_pyobj()
+        except zmq.Again:
+            print(f"[subscriber] Timeout after {frame_count} frames. Stopping.")
+            break
+
+        if msg is None:
+            print(f"[subscriber] Received stop signal. Total frames: {frame_count}")
+            break
+
+        if not isinstance(msg, dict):
+            continue
+
+        frame_count += 1
+        state, stats = projector.frame_to_state(msg)
+
+        if state is None:
+            action = -1
+            p_action1 = 0.0
+        else:
+            state_ready_count += 1
+            action, p_action1 = ensemble_action(agents, state, threshold=float(action_threshold))
+
+        actions.append(action)
+
+        if verbose and state is not None:
+            print(f"[subscriber] frame={frame_count:5d}  "
+                  f"p(light)={p_action1:.4f}  action={action}  "
+                  f"coverage={stats['coverage_ratio']:.2f}")
+
+        if frame_count % 100 == 0 and not verbose:
+            print(f"[subscriber] {frame_count} frames received, "
+                  f"{state_ready_count} state-ready, "
+                  f"action1_ratio={sum(1 for a in actions if a == 1) / max(1, len(actions)):.3f}")
+
+    sock.close()
+    print(f"[subscriber] Done. {frame_count} frames, {state_ready_count} state-ready, "
+          f"action1_count={sum(1 for a in actions if a == 1)}")
+    return actions
+
+
+# ============================================================
+# 最小测试入口
+# ============================================================
+
+if __name__ == "__main__":
+    summary = run_online_workflow(
+        h5_path=Path("data/Raw_Data/20260316_immobile_OptoAct_AWCON/w4/data_loader_saved.h5"),
+        out_dir=Path("outputs/online_worker_test"),
+        mode="dummy",
+        limit_frames=0,
+    )
+    print(f"Done. Eval: {summary.get('evaluation', {})}")

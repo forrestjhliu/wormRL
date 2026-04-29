@@ -15,15 +15,68 @@ python -m sac.train_sac --h5_path "data/Raw_Data/20260311/data_loader_saved.h5" 
 # Run naive baseline for comparison
 python -m sac.naive_policy_baseline --h5_path "data/Raw_Data/20260311/data_loader_saved.h5" --out_dir "outputs/runs_naive_policy"
 
-# Replay offline ZMQ messages through trained ensemble policy
-python -m sac.mainline_replay --input-pkl "data/example_data/zmq_messages.pkl" --run-dir "outputs/runs_discrete_sac"
-
+# Full pipeline (ZMQ generation + training + prediction), pure Python API
+python -c "
+from pathlib import Path
+from sac.mainline_replay import run_train_zmq_split
+run_train_zmq_split(
+    h5_path=Path('data/Raw_Data/20260316_immobile_OptoAct_AWCON/w4/data_loader_saved.h5'),
+    out_dir=Path('outputs/runs_full_pipeline'),
+)
+"
+# Replay offline ZMQ messages through trained ensemble (checkpoint-replay)
+python -c "
+from pathlib import Path
+from sac.mainline_replay import run_checkpoint_replay
+run_checkpoint_replay(
+    input_pkl=Path('outputs/full_pipeline_run/virtual_zmq_messages.pkl'),
+    run_dir=Path('outputs/full_pipeline_run'),
+    train_h5_path=Path('data/Raw_Data/20260316_immobile_OptoAct_AWCON/w4/data_loader_saved.h5'),
+)
+"
+# Online worker: dummy mode (70% train, 30% self-publish ZMQ → subscribe inference)
+python -c "
+from pathlib import Path
+from sac.online_worker import run_online_workflow
+run_online_workflow(
+    h5_path=Path('data/Raw_Data/20260316_immobile_OptoAct_AWCON/w4/data_loader_saved.h5'),
+    out_dir=Path('outputs/online_dummy'),
+    mode='dummy',
+    limit_frames=200,
+)
+"
+# Online worker: real mode (100% train, subscribe to external ZMQ PUB on port 33091)
+python -c "
+from pathlib import Path
+from sac.online_worker import run_online_workflow
+run_online_workflow(
+    h5_path=Path('data/Raw_Data/20260316_immobile_OptoAct_AWCON/w4/data_loader_saved.h5'),
+    out_dir=Path('outputs/online_real'),
+    mode='real',
+    max_frames=1000,
+)
+"
 # Generate virtual ZMQ frames from H5 data (for testing)
 python -c "from sac.generate_virtual_zmq_from_h5 import generate_virtual_zmq; generate_virtual_zmq(limit_frames=100)"
 
 # PCA visualization
 python -m scripts.pca_neuron5_visualization --h5-path "data/Raw_Data/20260311/data_loader_saved.h5"
 python -m scripts.pca_neuron2_w6_visualization --h5-path "data/Raw_Data/20260311/data_loader_saved_w6.h5"
+```
+
+# Data visualization
+python -m viz.v01_raw_signals --h5-path "data/Raw_Data/20260316_immobile_OptoAct_AWCON/w4/data_loader_saved.h5" --signal-source green --out-dir outputs/viz/
+python -m viz.v02_denoising --h5-path "data/Raw_Data/20260316_immobile_OptoAct_AWCON/w4/data_loader_saved.h5" --config-json "outputs/runs_discrete_sac/config.json" --out-dir outputs/viz/
+python -m viz.v03_nan_imputation --h5-path "data/Raw_Data/20260316_immobile_OptoAct_AWCON/w4/data_loader_saved.h5" --out-dir outputs/viz/
+python -m viz.v04_pca_analysis --run-dir "outputs/runs_discrete_sac" --out-dir outputs/viz/
+python -m viz.v05_frame_stacking --run-dir "outputs/runs_discrete_sac" --out-dir outputs/viz/
+python -m viz.v06_target_selection --run-dir "outputs/runs_discrete_sac" --out-dir outputs/viz/
+python -m viz.v07_reward_analysis --run-dir "outputs/runs_discrete_sac" --out-dir outputs/viz/
+python -m viz.v08_replay_buffer --run-dir "outputs/runs_discrete_sac" --out-dir outputs/viz/
+python -m viz.v09_training_curves --run-dir "outputs/runs_discrete_sac" --out-dir outputs/viz/
+python -m viz.v10_ensemble_behavior --run-dir "outputs/runs_discrete_sac" --out-dir outputs/viz/
+python -m viz.v11_policy_evaluation --prediction-dir "outputs/mainline_replay_w4_zmq_split" --out-dir outputs/viz/
+python -m viz.v12_pipeline_dashboard --h5-path "data/Raw_Data/20260316_immobile_OptoAct_AWCON/w4/data_loader_saved.h5" --run-dir "outputs/runs_discrete_sac" --prediction-dir "outputs/mainline_replay_w4_zmq_split" --out-dir outputs/viz/
 ```
 
 Always use `python -m module.path` (not `python path/to/file.py`) — imports are relative.

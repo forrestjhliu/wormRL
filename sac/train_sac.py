@@ -321,6 +321,8 @@ def train_sac_from_arrays(
     np.save(os.path.join(cfg.out_dir, "target_state.npy"), target.astype(np.float32))
     np.save(os.path.join(cfg.out_dir, "pca_components.npy"), pca.components_.astype(np.float32))
     np.save(os.path.join(cfg.out_dir, "pca_mean.npy"), pca.mean_.astype(np.float32))
+    np.save(os.path.join(cfg.out_dir, "pca_explained_variance_ratio.npy"),
+            pca.explained_variance_ratio_.astype(np.float32))
 
     replay, stats = build_offline_replay(
         states,
