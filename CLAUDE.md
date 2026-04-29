@@ -26,6 +26,21 @@ python -m scripts.pca_neuron5_visualization --h5-path "data/Raw_Data/20260311/da
 python -m scripts.pca_neuron2_w6_visualization --h5-path "data/Raw_Data/20260311/data_loader_saved_w6.h5"
 ```
 
+# Data visualization
+python -m viz.v01_raw_signals --h5-path "data/Raw_Data/20260316_immobile_OptoAct_AWCON/w4/data_loader_saved.h5" --signal-source green --out-dir outputs/viz/
+python -m viz.v02_denoising --h5-path "data/Raw_Data/20260316_immobile_OptoAct_AWCON/w4/data_loader_saved.h5" --config-json "outputs/runs_discrete_sac/config.json" --out-dir outputs/viz/
+python -m viz.v03_nan_imputation --h5-path "data/Raw_Data/20260316_immobile_OptoAct_AWCON/w4/data_loader_saved.h5" --out-dir outputs/viz/
+python -m viz.v04_pca_analysis --run-dir "outputs/runs_discrete_sac" --out-dir outputs/viz/
+python -m viz.v05_frame_stacking --run-dir "outputs/runs_discrete_sac" --out-dir outputs/viz/
+python -m viz.v06_target_selection --run-dir "outputs/runs_discrete_sac" --out-dir outputs/viz/
+python -m viz.v07_reward_analysis --run-dir "outputs/runs_discrete_sac" --out-dir outputs/viz/
+python -m viz.v08_replay_buffer --run-dir "outputs/runs_discrete_sac" --out-dir outputs/viz/
+python -m viz.v09_training_curves --run-dir "outputs/runs_discrete_sac" --out-dir outputs/viz/
+python -m viz.v10_ensemble_behavior --run-dir "outputs/runs_discrete_sac" --out-dir outputs/viz/
+python -m viz.v11_policy_evaluation --prediction-dir "outputs/mainline_replay_w4_zmq_split" --out-dir outputs/viz/
+python -m viz.v12_pipeline_dashboard --h5-path "data/Raw_Data/20260316_immobile_OptoAct_AWCON/w4/data_loader_saved.h5" --run-dir "outputs/runs_discrete_sac" --prediction-dir "outputs/mainline_replay_w4_zmq_split" --out-dir outputs/viz/
+```
+
 Always use `python -m module.path` (not `python path/to/file.py`) — imports are relative.
 
 ## Code Architecture
