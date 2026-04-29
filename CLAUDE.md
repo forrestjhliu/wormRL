@@ -119,3 +119,11 @@ Always use `python -m module.path` (not `python path/to/file.py`) — imports ar
 - **Early stopping**: Composite score (critic rel. improvement + critic CV + entropy gap MA) must stay below threshold for patience count.
 - **Online alignment**: Neuron ID-based mapping between online ZMQ frames and offline training order, not positional index.
 - **Environment**: pixi-managed with Python 3.12, CUDA 12.8, PyTorch 2.10.
+
+## Coding Style
+
+- Never put CLI argument parsing (argparse, click, etc.) inside core business logic.
+- All functionality must be encapsulated as reusable Python functions, classes, or modules.
+- Functions accept plain parameters (int, str, list, torch.Tensor, etc.), never argparse.Namespace or other CLI objects.
+- If a CLI entry point is needed, write a separate script file that calls the core functions. The core module itself must remain importable.
+- Code must be usable via `from xxx import yyy` directly, without requiring a prior script execution.
