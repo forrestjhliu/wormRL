@@ -411,7 +411,15 @@ def main() -> None:
 
     ratio, e = load_h5(args.h5_path, signal_source=args.signal_source)
     states, _ = build_states(ratio, pca_dim=args.pca_dim, stack_frames=args.stack_frames)
-    target_state = select_target(states, args.target_mode, args.target_index, args.target_file)
+    cfg_defaults = TrainConfig()
+    target_state = select_target(
+        states,
+        args.target_mode,
+        args.target_index,
+        args.target_file,
+        e_t=e,
+        post_light_frames=cfg_defaults.target_post_light_frames,
+    )
 
     responsive = find_most_light_responsive_neuron(ratio, e)
     selected_idx = int(responsive["neuron_index"])

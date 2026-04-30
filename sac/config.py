@@ -8,9 +8,11 @@ import numpy as np
 import torch
 
 
-TARGET_MODE_CHOICES = ("mean_last", "from_index", "from_file")
+DEFAULT_TARGET_MODE: str = "post_light_mean"
+TARGET_MODE_CHOICES = (DEFAULT_TARGET_MODE, "mean_last", "from_index", "from_file")
 SIGNAL_SOURCE_CHOICES = ("green", "red", "ratio")
 DEFAULT_SIGNAL_SOURCE = "green"
+DEFAULT_TARGET_POST_LIGHT_FRAMES: int = 3
 
 # 统一的目标熵常量 = ln(2) * 0.98 ≈ 0.68
 # DiscreteSACAgent、VectorizedSACEnsemble、TrainConfig 共用此值
@@ -68,9 +70,10 @@ class TrainConfig:
     es_critic_cv_tol: float = 0.12
     es_entropy_tol: float = 0.03
 
-    target_mode: str = "mean_last"
+    target_mode: str = DEFAULT_TARGET_MODE
     target_index: Optional[int] = None
     target_file: Optional[str] = None
+    target_post_light_frames: int = DEFAULT_TARGET_POST_LIGHT_FRAMES
 
     denoise_enabled: bool = True
     denoise_median_kernel: int = 7
@@ -124,7 +127,6 @@ def add_train_args(ap: argparse.ArgumentParser, defaults: Optional[TrainConfig] 
     ap.add_argument("--target_mode", type=str, default=cfg.target_mode, choices=TARGET_MODE_CHOICES)
     ap.add_argument("--target_index", type=int, default=cfg.target_index)
     ap.add_argument("--target_file", type=str, default=cfg.target_file)
-
     ap.add_argument("--denoise_enabled", action=argparse.BooleanOptionalAction, default=cfg.denoise_enabled)
     ap.add_argument("--denoise_median_kernel", type=int, default=cfg.denoise_median_kernel)
     ap.add_argument("--denoise_savgol_window", type=int, default=cfg.denoise_savgol_window)

@@ -16,7 +16,7 @@ from sac.data_utils import load_h5, select_target
 def prepare_live_components(config):
     """Fit PCA from the configured H5 file and choose the online target."""
     print(f"[Live] Loading H5: {config.h5_path}")
-    ratio, _ = load_h5(config.h5_path, signal_source=config.signal_source)
+    ratio, e = load_h5(config.h5_path, signal_source=config.signal_source)
 
     valid_mask = ~np.isnan(ratio).any(axis=1)
     ratio_valid = ratio[valid_mask]
@@ -30,6 +30,8 @@ def prepare_live_components(config):
         mode=config.target_mode,
         index=config.target_index,
         file_path=config.target_file,
+        e_t=e,
+        post_light_frames=config.target_post_light_frames,
     )
     return processor, target
 

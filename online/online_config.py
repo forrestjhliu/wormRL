@@ -3,6 +3,8 @@ from dataclasses import dataclass, replace
 from typing import Optional
 import os
 
+from sac.config import DEFAULT_TARGET_MODE, DEFAULT_TARGET_POST_LIGHT_FRAMES
+
 
 DEFAULT_SIGNAL_SOURCE = "green"
 
@@ -73,9 +75,10 @@ class OnlineConfig:
     virtual_publish: bool = False
 
     # Target selection
-    target_mode: str = "mean_last"
+    target_mode: str = DEFAULT_TARGET_MODE
     target_index: Optional[int] = None
     target_file: Optional[str] = None
+    target_post_light_frames: int = DEFAULT_TARGET_POST_LIGHT_FRAMES
 
     def __post_init__(self):
         self.state_dim = int(self.pca_dim) * int(self.stack_frames)

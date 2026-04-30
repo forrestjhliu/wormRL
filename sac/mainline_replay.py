@@ -16,7 +16,13 @@ import torch
 # ---- sac-package imports (relative first, absolute fallback) ----
 try:
     from . import h5_to_zmq
-    from .config import DEFAULT_SIGNAL_SOURCE, SIGNAL_SOURCE_CHOICES, TrainConfig
+    from .config import (
+        DEFAULT_SIGNAL_SOURCE,
+        DEFAULT_TARGET_MODE,
+        DEFAULT_TARGET_POST_LIGHT_FRAMES,
+        SIGNAL_SOURCE_CHOICES,
+        TrainConfig,
+    )
     from .data_utils import (
         OnlineFeatureProjector,
         load_offline_neuron_ids,
@@ -26,7 +32,13 @@ try:
     from .train_sac import resolve_device, train_sac_from_arrays
 except ImportError:
     import h5_to_zmq
-    from config import DEFAULT_SIGNAL_SOURCE, SIGNAL_SOURCE_CHOICES, TrainConfig
+    from config import (
+        DEFAULT_SIGNAL_SOURCE,
+        DEFAULT_TARGET_MODE,
+        DEFAULT_TARGET_POST_LIGHT_FRAMES,
+        SIGNAL_SOURCE_CHOICES,
+        TrainConfig,
+    )
     from data_utils import (
         OnlineFeatureProjector,
         load_offline_neuron_ids,
@@ -415,9 +427,10 @@ def run_train_zmq_split(
     target_entropy: float = 0.45,
     reward_on_action_only: bool = True,
     reward_clip: float = 5.0,
-    target_mode: str = "mean_last",
+    target_mode: str = DEFAULT_TARGET_MODE,
     target_index: Optional[int] = None,
     target_file: Optional[str] = None,
+    target_post_light_frames: int = DEFAULT_TARGET_POST_LIGHT_FRAMES,
     # prediction
     action_threshold: float = 0.5,
 ) -> Dict[str, Any]:
@@ -473,9 +486,10 @@ def run_train_zmq_split(
         target_entropy: Target entropy for automatic alpha tuning
         reward_on_action_only: If True, zero reward when no recorded light stimulus
         reward_clip: Reward normalization clip bound
-        target_mode: "mean_last" | "from_index" | "from_file"
+        target_mode: "post_light_mean" | "mean_last" | "from_index" | "from_file"
         target_index: Frame index for "from_index" mode
         target_file: .npy file for "from_file" mode
+        target_post_light_frames: Number of frames after light-on frames to average for "post_light_mean"
 
     --- Prediction ---
         action_threshold: Ensemble mean p(action=1) threshold for binary decision (default 0.5)
@@ -552,6 +566,7 @@ def run_train_zmq_split(
         reward_on_action_only=bool(reward_on_action_only), reward_clip=float(reward_clip),
         ensemble_n=int(ensemble_n), eval_every=int(eval_every),
         target_mode=str(target_mode), target_index=target_index, target_file=target_file,
+        target_post_light_frames=int(target_post_light_frames),
         denoise_enabled=False,
     )
     train_result = train_sac_from_arrays(features[:split_idx], light[:split_idx], train_cfg)

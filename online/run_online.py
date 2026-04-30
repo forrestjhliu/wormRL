@@ -42,7 +42,7 @@ def generate_replay_messages(config: OnlineConfig) -> Path:
 def prepare_offline_components(config: OnlineConfig):
     """Fit PCA, choose the target, and build the offline evaluation set."""
     print("\n[Main] Step 2: Fitting PCA on offline data...")
-    ratio, _ = load_h5(config.h5_path, signal_source=config.signal_source)
+    ratio, e = load_h5(config.h5_path, signal_source=config.signal_source)
 
     valid_mask = ~np.isnan(ratio).any(axis=1)
     ratio_valid = ratio[valid_mask]
@@ -59,6 +59,8 @@ def prepare_offline_components(config: OnlineConfig):
         mode=config.target_mode,
         index=config.target_index,
         file_path=config.target_file,
+        e_t=e,
+        post_light_frames=config.target_post_light_frames,
     )
     print(f"[Main] Target state: shape={target.shape}, norm={np.linalg.norm(target):.4f}")
 

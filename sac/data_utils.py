@@ -7,10 +7,10 @@ import numpy as np
 from sklearn.decomposition import PCA
 
 try:
-    from .config import DEFAULT_SIGNAL_SOURCE, SIGNAL_SOURCE_CHOICES
+    from .config import DEFAULT_SIGNAL_SOURCE, DEFAULT_TARGET_POST_LIGHT_FRAMES, SIGNAL_SOURCE_CHOICES
     from .sac_agent import Replay
 except ImportError:
-    from config import DEFAULT_SIGNAL_SOURCE, SIGNAL_SOURCE_CHOICES
+    from config import DEFAULT_SIGNAL_SOURCE, DEFAULT_TARGET_POST_LIGHT_FRAMES, SIGNAL_SOURCE_CHOICES
     from sac_agent import Replay
 
 try:
@@ -201,12 +201,45 @@ def project_states_with_pca(
 
 
 def select_target(
-    states_t20: np.ndarray, mode: str, index: Optional[int], file_path: Optional[str]
+    states_t20: np.ndarray,
+    mode: str,
+    index: Optional[int],
+    file_path: Optional[str],
+    e_t: Optional[np.ndarray] = None,
+    post_light_frames: int = DEFAULT_TARGET_POST_LIGHT_FRAMES,
 ) -> np.ndarray:
     """根据不同模式选择 20 维目标状态。"""
-    valid = states_t20[~np.isnan(states_t20).any(axis=1)]
+    states = np.asarray(states_t20, dtype=np.float32)
+    valid_mask = ~np.isnan(states).any(axis=1)
+    valid = states[valid_mask]
     if valid.shape[0] == 0:
         raise ValueError("没有可用 state（可能数据太短或堆叠参数不合理）")
+
+    if mode == "post_light_mean":
+        if e_t is None:
+            raise ValueError("mode=post_light_mean requires e_t light labels")
+        e = np.asarray(e_t, dtype=np.float32).reshape(-1)
+        t = min(int(e.shape[0]), int(states.shape[0]))
+        if t <= 0:
+            raise ValueError("empty states/e_t for mode=post_light_mean")
+        states = states[:t]
+        valid_mask = valid_mask[:t]
+        e = e[:t]
+
+        n_after = int(post_light_frames)
+        if n_after < 1:
+            raise ValueError(f"post_light_frames must be >= 1, got {post_light_frames}")
+        light_idx = np.flatnonzero(e > 0.5)
+        if light_idx.shape[0] == 0:
+            raise ValueError("mode=post_light_mean found no light-on frames in e_t")
+
+        offsets = np.arange(1, n_after + 1, dtype=np.int64)
+        candidate_idx = (light_idx[:, None].astype(np.int64) + offsets[None, :]).reshape(-1)
+        candidate_idx = np.unique(candidate_idx[(candidate_idx >= 0) & (candidate_idx < t)])
+        candidate_idx = candidate_idx[valid_mask[candidate_idx]]
+        if candidate_idx.shape[0] == 0:
+            raise ValueError("mode=post_light_mean found no valid post-light states")
+        return states[candidate_idx].mean(axis=0).astype(np.float32)
 
     if mode == "mean_last":
         k = min(5, valid.shape[0])

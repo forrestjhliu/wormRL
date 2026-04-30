@@ -316,7 +316,14 @@ def train_sac_from_arrays(
         print(f"[denoise] done, ratio shape={ratio.shape}")
 
     states, pca = build_states(ratio, pca_dim=cfg.pca_dim, stack_frames=cfg.stack_frames)
-    target = select_target(states, cfg.target_mode, cfg.target_index, cfg.target_file)
+    target = select_target(
+        states,
+        cfg.target_mode,
+        cfg.target_index,
+        cfg.target_file,
+        e_t=e,
+        post_light_frames=cfg.target_post_light_frames,
+    )
 
     np.save(os.path.join(cfg.out_dir, "target_state.npy"), target.astype(np.float32))
     np.save(os.path.join(cfg.out_dir, "pca_components.npy"), pca.components_.astype(np.float32))
