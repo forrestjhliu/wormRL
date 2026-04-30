@@ -28,6 +28,12 @@ try:
         load_offline_neuron_ids,
         project_states_with_pca,
     )
+    from .plot_html import (
+        _decision_frequency_stats,
+        _project_frame_pcs,
+        save_pc_policy_distribution_html,
+        save_validation_prediction_html,
+    )
     from .sac_agent import DiscreteSACAgent
     from .train_sac import resolve_device, train_sac_from_arrays
 except ImportError:
@@ -43,6 +49,12 @@ except ImportError:
         OnlineFeatureProjector,
         load_offline_neuron_ids,
         project_states_with_pca,
+    )
+    from sac.plot_html import (
+        _decision_frequency_stats,
+        _project_frame_pcs,
+        save_pc_policy_distribution_html,
+        save_validation_prediction_html,
     )
     from sac_agent import DiscreteSACAgent
     from train_sac import resolve_device, train_sac_from_arrays
@@ -380,7 +392,6 @@ def build_test_prediction_rows(
         }
     return rows, metrics
 
-
 # ============================================================
 # Main workflow: train-zmq-split
 # ============================================================
@@ -402,6 +413,8 @@ def run_train_zmq_split(
     output_zmq_pkl: Optional[Path] = None,
     output_csv: Optional[Path] = None,
     output_summary_json: Optional[Path] = None,
+    output_validation_html: Optional[Path] = None,
+    output_pc_policy_html: Optional[Path] = None,
     # denoising
     denoise_enabled: bool = True,
     denoise_median_kernel: int = 7,
@@ -461,6 +474,8 @@ def run_train_zmq_split(
         output_zmq_pkl: Path to save generated ZMQ pickle stream
         output_csv: Path for per-frame prediction CSV
         output_summary_json: Path for summary JSON
+        output_validation_html: HTML summary of validation activity, model light decisions, and target_state
+        output_pc_policy_html: HTML plot of PC-space policy tendency
 
     --- Denoising (applied to full feature matrix before split) ---
         denoise_enabled: If True, apply Median+Savitzky-Golay batch denoising
@@ -511,9 +526,15 @@ def run_train_zmq_split(
         output_csv = out_dir / "test_light_predictions.csv"
     if output_summary_json is None:
         output_summary_json = out_dir / "summary.json"
+    if output_validation_html is None:
+        output_validation_html = out_dir / "validation_light_predictions.html"
+    if output_pc_policy_html is None:
+        output_pc_policy_html = out_dir / "pc_policy_distribution.html"
     output_zmq_pkl = resolve_output_path(output_zmq_pkl)
     output_csv = resolve_output_path(output_csv)
     output_summary_json = resolve_output_path(output_summary_json)
+    output_validation_html = resolve_output_path(output_validation_html)
+    output_pc_policy_html = resolve_output_path(output_pc_policy_html)
 
     # ---- 1. H5 → ZMQ 消息生成 ----
     print(f"[ZMQ] h5={h5_path}")
@@ -592,6 +613,25 @@ def run_train_zmq_split(
         ensemble=ensemble, states=states, messages=messages, light=light,
         split_idx=split_idx, threshold=float(action_threshold),
     )
+    validation_frequency = _decision_frequency_stats(rows, action_threshold=float(action_threshold))
+    validation_html_path = save_validation_prediction_html(
+        output_path=output_validation_html,
+        features=features,
+        neuron_ids=neuron_ids,
+        rows=rows,
+        target_state=train_result["target"],
+        pca_dim=int(pca_meta["pca_dim"]),
+        action_threshold=float(action_threshold),
+    )
+    frame_pc_scores = _project_frame_pcs(features, pca)
+    pc_policy_html_path = save_pc_policy_distribution_html(
+        output_path=output_pc_policy_html,
+        pc_scores=frame_pc_scores,
+        rows=rows,
+        target_state=train_result["target"],
+        pca_dim=int(pca_meta["pca_dim"]),
+        action_threshold=float(action_threshold),
+    )
 
     # ---- 8. 输出 CSV + JSON ----
     ensure_parent(output_csv)
@@ -608,6 +648,8 @@ def run_train_zmq_split(
         "mode": "train-zmq-split", "h5_path": str(h5_path),
         "output_zmq_pkl": str(output_zmq_pkl), "out_dir": str(out_dir),
         "output_csv": str(output_csv),
+        "output_validation_html": str(validation_html_path),
+        "output_pc_policy_html": str(pc_policy_html_path),
         "total_frames": int(total_frames), "train_frames": int(split_idx),
         "test_frames": int(total_frames - split_idx),
         "split_ratio": float(split_ratio),
@@ -624,6 +666,7 @@ def run_train_zmq_split(
         "train": train_result["ensemble_summary"],
         "agent_summaries": train_result["agent_summaries"],
         "prediction": prediction_stats,
+        "validation_frequency": validation_frequency,
         "action_threshold": float(action_threshold), "device": device,
         "note": (
             "ZMQ messages are generated via sac.h5_to_zmq. Training is delegated to "
@@ -643,7 +686,15 @@ def run_train_zmq_split(
     )
     if prediction_stats.get("accuracy") is not None:
         print(f"[DONE] test_accuracy={prediction_stats['accuracy']:.4f}")
+    print(
+        f"[DONE] validation_pred_light_frequency="
+        f"{validation_frequency['pred_light_frame_ratio']:.4f} "
+        f"({validation_frequency['pred_light_frames']}/{validation_frequency['frames']} frames), "
+        f"duration_ratio={validation_frequency['pred_light_duration_ratio']:.4f}"
+    )
     print(f"[DONE] predictions={output_csv}")
+    print(f"[DONE] validation_html={validation_html_path}")
+    print(f"[DONE] pc_policy_html={pc_policy_html_path}")
     print(f"[DONE] summary={output_summary_json}")
     return summary
 
