@@ -20,12 +20,26 @@ except ImportError:
 
 try:
     from utils.filter import batch_denoise_median_sg
+    from utils.best_checkpoints import (
+        BestCheckpointSpec,
+        BestCheckpointTracker,
+        build_best_checkpoint_index,
+        json_safe,
+        write_json,
+    )
 except ImportError:
     # 直接运行时，将项目根目录加入 sys.path
     _project_root = str(Path(__file__).resolve().parents[1])
     if _project_root not in sys.path:
         sys.path.insert(0, _project_root)
     from utils.filter import batch_denoise_median_sg
+    from utils.best_checkpoints import (
+        BestCheckpointSpec,
+        BestCheckpointTracker,
+        build_best_checkpoint_index,
+        json_safe,
+        write_json,
+    )
 
 
 def print_cuda_debug_info() -> None:
@@ -212,6 +226,87 @@ def update_best_pseudo_reward_summary(summary_item, eval_history) -> None:
         best = max(valid, key=lambda x: float(x[key]))
         summary_item[f"best_{key}"] = float(best[key])
         summary_item[f"best_{key}_step"] = int(best["step"])
+
+
+BEST_CHECKPOINT_SPECS = (
+    BestCheckpointSpec(
+        tag="best_hard_lift",
+        metric="pseudo_reward_hard_lift",
+        direction="max",
+        checkpoint_dir="checkpoints_best_hard_lift",
+        description=(
+            "Primary offline-SAC policy checkpoint: highest hard-threshold "
+            "pseudo reward lift on the fixed offline evaluation set."
+        ),
+    ),
+    BestCheckpointSpec(
+        tag="best_soft_lift",
+        metric="pseudo_reward_soft_lift",
+        direction="max",
+        checkpoint_dir="checkpoints_best_soft_lift",
+        description=(
+            "Smooth offline-SAC policy checkpoint: highest probability-weighted "
+            "pseudo reward lift on the fixed offline evaluation set."
+        ),
+    ),
+    BestCheckpointSpec(
+        tag="best_convergence",
+        metric="convergence_score",
+        direction="min",
+        checkpoint_dir="checkpoints_best_convergence",
+        description=(
+            "Training-stability checkpoint: lowest convergence score "
+            "(critic relative improvement + critic CV + entropy gap scale)."
+        ),
+    ),
+)
+
+
+def _checkpoint_path_for_agent(out_dir: str, spec: BestCheckpointSpec, agent_idx: int) -> str:
+    return os.path.join(out_dir, str(spec.checkpoint_dir), f"agent_{agent_idx:02d}.pt")
+
+
+def _write_best_checkpoint_index(out_dir: str, best_records) -> None:
+    write_json(
+        os.path.join(out_dir, "best_checkpoints.json"),
+        build_best_checkpoint_index(
+            BEST_CHECKPOINT_SPECS,
+            best_records,
+            records_key="agents",
+        ),
+    )
+
+
+def _save_best_agent_checkpoints(
+    ensemble: VectorizedSACEnsemble,
+    agent_idx: int,
+    rec: dict,
+    out_dir: str,
+    tracker: BestCheckpointTracker,
+) -> list:
+    spec_by_tag = {spec.tag: spec for spec in BEST_CHECKPOINT_SPECS}
+    updates = tracker.update(
+        rec,
+        step=int(rec["step"]),
+        path_for=lambda spec: _checkpoint_path_for_agent(out_dir, spec, agent_idx),
+        eval_metrics=rec,
+        extra_record={"agent": int(agent_idx)},
+    )
+    saved = []
+    for record in updates:
+        spec = spec_by_tag[record["tag"]]
+        checkpoint_path = record["path"]
+        ensemble.save_agent(agent_idx, checkpoint_path)
+        meta = {
+            "agent": int(agent_idx),
+            "step": int(rec["step"]),
+            "checkpoint_kind": spec.tag,
+            "selection": record,
+            "eval_metrics": rec,
+        }
+        write_json(os.path.splitext(checkpoint_path)[0] + ".json", meta)
+        saved.append(checkpoint_path)
+    return saved
 
 
 def save_agent_convergence_plot(
@@ -411,6 +506,9 @@ def train_sac_from_arrays(
         "converged_streak": [0] * n_agents,
         "early_stopped": [False] * n_agents,
         "stop_step": [cfg.updates] * n_agents,
+        "best_checkpoint_trackers": [
+            BestCheckpointTracker(BEST_CHECKPOINT_SPECS) for _ in range(n_agents)
+        ],
     }
     active_mask = torch.ones(n_agents, dtype=torch.bool, device=device)
 
@@ -466,6 +564,19 @@ def train_sac_from_arrays(
                 )
                 rec.update(conv)
 
+                saved_best = _save_best_agent_checkpoints(
+                    ensemble=ensemble,
+                    agent_idx=agent_idx,
+                    rec=rec,
+                    out_dir=cfg.out_dir,
+                    tracker=per_agent["best_checkpoint_trackers"][agent_idx],
+                )
+                if saved_best:
+                    _write_best_checkpoint_index(
+                        cfg.out_dir,
+                        [tracker.as_dict() for tracker in per_agent["best_checkpoint_trackers"]],
+                    )
+
                 if rec["converged_now"]:
                     per_agent["converged_streak"][agent_idx] += 1
                 else:
@@ -517,6 +628,7 @@ def train_sac_from_arrays(
             "eval_points": int(len(per_agent["eval_history"][agent_idx])),
             "score_threshold": float(score_threshold),
             "plot_path": plot_path,
+            "best_checkpoints": per_agent["best_checkpoint_trackers"][agent_idx].as_dict(),
         }
         h = per_agent["eval_history"][agent_idx]
         if len(h):
@@ -524,8 +636,13 @@ def train_sac_from_arrays(
             update_best_pseudo_reward_summary(summary_item, h)
         agent_summaries.append(summary_item)
 
+    _write_best_checkpoint_index(
+        cfg.out_dir,
+        [tracker.as_dict() for tracker in per_agent["best_checkpoint_trackers"]],
+    )
+
     with open(os.path.join(cfg.out_dir, "agent_stop_summary.json"), "w", encoding="utf-8") as f:
-        json.dump(agent_summaries, f, ensure_ascii=False, indent=2)
+        json.dump(json_safe(agent_summaries), f, ensure_ascii=False, indent=2)
 
     # ---- 集成评估 ----
     p = ensemble.act_prob(pseudo_eval["states"])
@@ -536,13 +653,20 @@ def train_sac_from_arrays(
             "ensemble_vote_action1_ratio": float(vote.mean()),
             "valid_states": int(valid_states.shape[0]),
             "pseudo_reward_eval_steps": int(p.shape[0]),
+            "best_checkpoint_dirs": {
+                spec.tag: spec.checkpoint_dir for spec in BEST_CHECKPOINT_SPECS
+            },
         }
         summary.update(compute_pseudo_reward_metrics(p[:, 1], pseudo_eval["raw"], pseudo_eval["centered"]))
     else:
         summary = {"ensemble_mean_prob_action1": 0.0, "ensemble_vote_action1_ratio": 0.0, "valid_states": 0}
+    summary.setdefault(
+        "best_checkpoint_dirs",
+        {spec.tag: spec.checkpoint_dir for spec in BEST_CHECKPOINT_SPECS},
+    )
 
     with open(os.path.join(cfg.out_dir, "ensemble_summary.json"), "w", encoding="utf-8") as f:
-        json.dump(summary, f, ensure_ascii=False, indent=2)
+        json.dump(json_safe(summary), f, ensure_ascii=False, indent=2)
 
     print("Training finished. Output dir:", cfg.out_dir)
     print("Ensemble summary:", summary)

@@ -2,6 +2,7 @@
 # Edit at https://www.toptal.com/developers/gitignore?templates=visualstudiocode
 data/
 outputs/
+/theis
 
 rl_analysis_outputs/
 NOTES&TODOS.md

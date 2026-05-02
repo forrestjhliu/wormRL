@@ -92,6 +92,7 @@ def run_online_workflow(
     target_file: Optional[str] = None,
     # inference
     action_threshold: float = 0.5,
+    checkpoint_subdir: str = "checkpoints",
     fill_policy: str = "carry",
     channel_index: int = 0,
     denoise_enabled: bool = True,
@@ -189,7 +190,12 @@ def run_online_workflow(
     print(f"[online] Training done. Ensemble summary: {json.dumps(train_result['ensemble_summary'], indent=2)}")
 
     # ---- 4. 重载 checkpoint + 构建 OnlineFeatureProjector ----
-    agents, agent_meta = load_ensemble_agents(out_dir, ensemble_n, device)
+    agents, agent_meta = load_ensemble_agents(
+        out_dir,
+        ensemble_n,
+        device,
+        checkpoint_subdir=checkpoint_subdir,
+    )
     offline_ids = load_offline_neuron_ids(str(h5_path), signal_source=signal_source)
     pca_components = np.load(out_dir / "pca_components.npy").astype(np.float32)
     pca_mean = np.load(out_dir / "pca_mean.npy").astype(np.float32).reshape(-1)

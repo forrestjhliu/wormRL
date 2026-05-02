@@ -45,7 +45,8 @@ class TrainConfig:
     gamma: float = 0.99
     tau: float = 0.005
     batch_size: int = 128
-    updates: int = 16000
+    updates: int = 10000
+
 
     warmup_samples: int = 1024
     replay_size: int = 200000
@@ -59,7 +60,7 @@ class TrainConfig:
     reward_on_action_only: bool = True
     reward_clip: float = 5.0
 
-    ensemble_n: int = 20
+    ensemble_n: int = 2
     eval_every: int = 500
 
     early_stop: bool = True

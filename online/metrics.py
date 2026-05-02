@@ -1,27 +1,12 @@
 """Metrics tracking, convergence score computation, and visualization for online RL."""
 import json
-import math
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
 from sac.data_utils import compute_reward_signal
-
-
-def _json_safe(value: Any) -> Any:
-    """Convert NumPy values and non-finite floats into JSON-safe values."""
-    if isinstance(value, dict):
-        return {str(k): _json_safe(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_safe(v) for v in value]
-    if isinstance(value, np.ndarray):
-        return _json_safe(value.tolist())
-    if isinstance(value, np.generic):
-        return _json_safe(value.item())
-    if isinstance(value, float):
-        return value if math.isfinite(value) else None
-    return value
+from utils.best_checkpoints import json_safe as _json_safe
 
 
 def compute_online_convergence_score(
@@ -197,7 +182,11 @@ class OnlineLogger:
         # Best tracking
         self.best_convergence_score = float('inf')
         self.best_pseudo_reward = float('-inf')
+        self.best_hard_lift = float('-inf')
         self.best_step = 0
+        self.best_convergence_step = 0
+        self.best_soft_lift_step = 0
+        self.best_hard_lift_step = 0
 
     def add_training_step(
         self,
@@ -286,11 +275,22 @@ class OnlineLogger:
         # Update best
         if conv["convergence_score"] < self.best_convergence_score:
             self.best_convergence_score = conv["convergence_score"]
+            self.best_convergence_step = step
             metrics["is_best_convergence"] = True
+
+        eval_hard_lift = metrics.get("eval_hard_lift", float('nan'))
+        if not np.isnan(eval_hard_lift) and eval_hard_lift > self.best_hard_lift:
+            self.best_hard_lift = eval_hard_lift
+            self.best_hard_lift_step = step
+            self.best_step = step
+            metrics["is_best_hard_lift"] = True
 
         eval_pseudo = metrics.get("eval_soft_lift", float('nan'))
         if not np.isnan(eval_pseudo) and eval_pseudo > self.best_pseudo_reward:
             self.best_pseudo_reward = eval_pseudo
+            self.best_soft_lift_step = step
+            metrics["is_best_soft_lift"] = True
+            # Backward-compatible flag used by older analysis scripts.
             metrics["is_best_pseudo"] = True
 
         self.eval_history.append(metrics)
@@ -326,6 +326,14 @@ class OnlineLogger:
             json.dump({
                 "history": _json_safe([h for h in self.history if "step" in h]),
                 "eval_history": _json_safe(self.eval_history),
+                "best": _json_safe({
+                    "best_convergence_score": self.best_convergence_score,
+                    "best_convergence_step": self.best_convergence_step,
+                    "best_soft_lift": self.best_pseudo_reward,
+                    "best_soft_lift_step": self.best_soft_lift_step,
+                    "best_hard_lift": self.best_hard_lift,
+                    "best_hard_lift_step": self.best_hard_lift_step,
+                }),
             }, f, indent=2)
 
         eval_path = self.out_dir / "eval_log.jsonl"
@@ -342,7 +350,11 @@ class OnlineLogger:
             "eval_history": self.eval_history,
             "best_convergence_score": self.best_convergence_score,
             "best_pseudo_reward": self.best_pseudo_reward,
+            "best_hard_lift": self.best_hard_lift,
             "best_step": self.best_step,
+            "best_convergence_step": self.best_convergence_step,
+            "best_soft_lift_step": self.best_soft_lift_step,
+            "best_hard_lift_step": self.best_hard_lift_step,
         })
         report_path = self.out_dir / "training_report.html"
         data_json = json.dumps(payload, ensure_ascii=True)

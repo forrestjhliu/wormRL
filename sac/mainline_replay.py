@@ -117,6 +117,7 @@ def load_ensemble_agents(
     run_dir: Path,
     num_agents: Optional[int],
     device: str,
+    checkpoint_subdir: str = "checkpoints",
 ) -> Tuple[List[DiscreteSACAgent], Dict[str, Any]]:
     config_path = run_dir / "config.json"
     pca_components_path = run_dir / "pca_components.npy"
@@ -141,8 +142,9 @@ def load_ensemble_agents(
 
     agents: List[DiscreteSACAgent] = []
     loaded_ckpts: List[str] = []
+    checkpoint_dir = run_dir / str(checkpoint_subdir)
     for idx in range(resolved_num_agents):
-        ckpt_path = run_dir / "checkpoints" / f"agent_{idx:02d}.pt"
+        ckpt_path = checkpoint_dir / f"agent_{idx:02d}.pt"
         if not ckpt_path.exists():
             raise FileNotFoundError(f"missing checkpoint: {ckpt_path}")
 
@@ -173,6 +175,7 @@ def load_ensemble_agents(
         "pca_dim": pca_dim, "stack_frames": stack_frames, "state_dim": state_dim,
         "hidden": hidden, "target_entropy": target_entropy,
         "num_agents": resolved_num_agents,
+        "checkpoint_subdir": str(checkpoint_subdir),
         "signal_source": str(cfg.get("signal_source", DEFAULT_SIGNAL_SOURCE)),
         "loaded_checkpoints": loaded_ckpts,
     }
@@ -714,6 +717,7 @@ def run_checkpoint_replay(
     channel_index: int = 0,
     action_threshold: float = 0.5,
     num_agents: Optional[int] = None,
+    checkpoint_subdir: str = "checkpoints",
     fill_policy: str = "carry",
     device: str = "auto",
     denoise_enabled: bool = True,
@@ -731,7 +735,7 @@ def run_checkpoint_replay(
 
     Args:
         input_pkl: Path to pickled ZMQ message stream
-        run_dir: Directory containing config.json, pca_*.npy, checkpoints/
+        run_dir: Directory containing config.json, pca_*.npy, and checkpoint directory
         train_h5_path: H5 used to derive offline neuron-ID order
 
     --- Output paths (auto-generated if None) ---
@@ -744,6 +748,9 @@ def run_checkpoint_replay(
         action_threshold: Ensemble mean p(action=1) threshold (default 0.5)
         num_agents: How many ensemble agents to load (None → from config)
         fill_policy: "carry" | "mean" | "zero" — how to fill missing offline neurons
+
+        checkpoint_subdir: run_dir subdirectory containing agent_XX.pt files.
+            Use "checkpoints_best_hard_lift" to replay the primary best policy.
 
     --- Hardware ---
         device: "auto" | "cpu" | "cuda:0"
@@ -770,7 +777,12 @@ def run_checkpoint_replay(
     output_summary_json = resolve_output_path(output_summary_json)
 
     # ---- 1. 加载训练好的 ensemble checkpoints ----
-    agents, agent_meta = load_ensemble_agents(run_dir, num_agents, device)
+    agents, agent_meta = load_ensemble_agents(
+        run_dir,
+        num_agents,
+        device,
+        checkpoint_subdir=checkpoint_subdir,
+    )
     signal_source = signal_source or agent_meta.get("signal_source", DEFAULT_SIGNAL_SOURCE)
     if signal_source not in SIGNAL_SOURCE_CHOICES:
         raise ValueError(f"signal_source must be one of {SIGNAL_SOURCE_CHOICES}, got {signal_source!r}")

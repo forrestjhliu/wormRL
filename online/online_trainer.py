@@ -4,7 +4,7 @@ import sys
 import time
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 import torch
@@ -19,6 +19,47 @@ from .dueling_dqn import DQNAgent
 from .replay_buffer import PrioritizedReplayBuffer
 from .state_buffer import OfflineStateProcessor
 from .metrics import OnlineLogger
+from utils.best_checkpoints import (
+    BestCheckpointSpec,
+    BestCheckpointTracker,
+    build_best_checkpoint_index,
+    json_safe,
+    write_json,
+)
+
+
+ONLINE_BEST_CHECKPOINT_SPECS = (
+    BestCheckpointSpec(
+        tag="best_hard_lift",
+        metric="eval_hard_lift",
+        direction="max",
+        checkpoint_name="best_hard_lift.pt",
+        description=(
+            "Primary policy-performance checkpoint: highest hard-threshold "
+            "pseudo reward lift on the offline evaluation set."
+        ),
+    ),
+    BestCheckpointSpec(
+        tag="best_soft_lift",
+        metric="eval_soft_lift",
+        direction="max",
+        checkpoint_name="best_soft_lift.pt",
+        description=(
+            "Smooth policy-performance checkpoint: highest probability-weighted "
+            "pseudo reward lift on the offline evaluation set."
+        ),
+    ),
+    BestCheckpointSpec(
+        tag="best_convergence",
+        metric="eval_convergence_score",
+        direction="min",
+        checkpoint_name="best_convergence.pt",
+        description=(
+            "Training-stability checkpoint: lowest convergence score "
+            "(TD-error CV + Q-value CV + epsilon/10)."
+        ),
+    ),
+)
 
 
 class OnlineTrainer:
@@ -99,6 +140,7 @@ class OnlineTrainer:
         self.q_values: List[float] = []
         self.td_errors: List[float] = []
         self.last_eval_metrics: Dict[str, float] = {}
+        self.best_checkpoint_tracker = BestCheckpointTracker(ONLINE_BEST_CHECKPOINT_SPECS)
 
         # Output directory
         self.out_dir = Path(config.out_dir)
@@ -172,7 +214,17 @@ class OnlineTrainer:
         metrics = self.logger.evaluate_policy(self.agent, self.total_steps)
         return metrics
 
-    def save_checkpoint(self, path: Optional[Path] = None) -> Path:
+    def save_checkpoint(
+        self,
+        path: Optional[Path] = None,
+        *,
+        checkpoint_kind: str = "periodic",
+        selection_metric: Optional[str] = None,
+        selection_direction: Optional[str] = None,
+        selection_value: Optional[float] = None,
+        selection_description: Optional[str] = None,
+        eval_metrics: Optional[Dict[str, Any]] = None,
+    ) -> Path:
         """Save training checkpoint with metrics."""
         if path is None:
             path = self.out_dir / f"checkpoint_{self.total_steps}.pt"
@@ -183,17 +235,67 @@ class OnlineTrainer:
         meta = {
             "total_steps": self.total_steps,
             "episode_count": self.episode_count,
+            "checkpoint_kind": checkpoint_kind,
             "config": vars(self.config),
             "best_convergence_score": self.logger.best_convergence_score,
             "best_pseudo_reward": self.logger.best_pseudo_reward,
+            "best_hard_lift": self.logger.best_hard_lift,
         }
+        if selection_metric is not None:
+            meta["selection"] = {
+                "metric": selection_metric,
+                "direction": selection_direction,
+                "value": selection_value,
+                "description": selection_description,
+            }
+        if eval_metrics is not None:
+            meta["eval_metrics"] = eval_metrics
         with open(path.with_suffix(".json"), "w") as f:
-            json.dump(meta, f, indent=2)
+            json.dump(json_safe(meta), f, indent=2)
 
         # Save logger data
         self.logger.save_json_logs()
 
         return path
+
+    def _write_best_checkpoint_index(self) -> None:
+        """Persist a compact index of named best checkpoints."""
+        write_json(
+            self.out_dir / "best_checkpoints.json",
+            build_best_checkpoint_index(
+                ONLINE_BEST_CHECKPOINT_SPECS,
+                self.best_checkpoint_tracker.as_dict(),
+            ),
+        )
+
+    def _save_best_checkpoints(self, eval_metrics: Dict[str, Any]) -> List[Path]:
+        """Save named checkpoints when an evaluation metric reaches a new best."""
+        spec_by_tag = {spec.tag: spec for spec in ONLINE_BEST_CHECKPOINT_SPECS}
+        updates = self.best_checkpoint_tracker.update(
+            eval_metrics,
+            step=self.total_steps,
+            path_for=lambda spec: self.out_dir / str(spec.checkpoint_name),
+            eval_metrics=eval_metrics,
+        )
+
+        saved_paths: List[Path] = []
+        for record in updates:
+            spec = spec_by_tag[record["tag"]]
+            checkpoint_path = Path(record["path"])
+            checkpoint_path = self.save_checkpoint(
+                checkpoint_path,
+                checkpoint_kind=spec.tag,
+                selection_metric=spec.metric,
+                selection_direction=spec.direction,
+                selection_value=record["value"],
+                selection_description=spec.description,
+                eval_metrics=eval_metrics,
+            )
+            saved_paths.append(checkpoint_path)
+
+        if saved_paths:
+            self._write_best_checkpoint_index()
+        return saved_paths
 
     def _recent_stats(self) -> Dict[str, float]:
         """Return compact recent training statistics."""
@@ -325,6 +427,9 @@ class OnlineTrainer:
                         eval_metrics = self.evaluate_policy()
                         if eval_metrics:
                             self.last_eval_metrics = eval_metrics
+                            best_paths = self._save_best_checkpoints(eval_metrics)
+                            for best_path in best_paths:
+                                self._write_progress(f"[Train] Best checkpoint updated: {best_path}")
                             if self._progress_bar is None and self.logger.should_save(self.total_steps):
                                 self._write_progress(
                                     f"[Eval] step={self.total_steps:6d} | "
@@ -371,4 +476,5 @@ class OnlineTrainer:
             self.logger.save_visualizations(self.total_steps, self.agent)
         print(f"[Train] Training complete. Total steps={self.total_steps}, episodes={self.episode_count}")
         print(f"[Train] Best convergence score: {self.logger.best_convergence_score:.4f}")
-        print(f"[Train] Best pseudo reward lift: {self.logger.best_pseudo_reward:.4f}")
+        print(f"[Train] Best soft reward lift: {self.logger.best_pseudo_reward:.4f}")
+        print(f"[Train] Best hard reward lift: {self.logger.best_hard_lift:.4f}")
