@@ -3,8 +3,7 @@
 data/
 outputs/
 thesis/
-scripts/
-
+scripts/training_data_coll
 
 rl_analysis_outputs/
 NOTES&TODOS.md
