@@ -45,7 +45,7 @@ class TrainConfig:
     gamma: float = 0.99
     tau: float = 0.005
     batch_size: int = 128
-    updates: int = 10000
+    updates: int = 16000
 
 
     warmup_samples: int = 1024

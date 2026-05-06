@@ -103,6 +103,9 @@ def run_online_workflow(
     # real mode
     max_frames: int = 0,
     labjack_enabled: bool = False,
+    # post-analysis
+    analyze_h5: Optional[str] = None,
+    analyze_rl_start_frame: Optional[float] = None,
 ) -> Dict[str, Any]:
     """在线推理工作流。
 
@@ -117,6 +120,8 @@ def run_online_workflow(
 
     训练参数: 同 train_sac_from_arrays
     推理参数: 同 OnlineFeatureProjector + ensemble_action
+    analyze_h5: 闭环实验 H5 路径 (default None = 使用 h5_path), 用于后分析
+    analyze_rl_start_frame: RL 开始帧 (default None = 自动检测)
     """
     if mode not in ("dummy", "real"):
         raise ValueError(f"mode must be 'dummy' or 'real', got {mode!r}")
@@ -241,6 +246,16 @@ def run_online_workflow(
 
     result["mode"] = mode
     result["out_dir"] = str(out_dir)
+
+    # ---- 6. 闭环实验后分析 ----
+    _run_post_analysis(
+        out_dir=out_dir,
+        h5_path=h5_path,
+        analyze_h5=analyze_h5,
+        rl_start_frame=analyze_rl_start_frame,
+        signal_source=signal_source,
+    )
+
     return result
 
 
@@ -487,13 +502,50 @@ def _subscribe_and_infer(
 
 
 # ============================================================
+# 闭环实验后分析
+# ============================================================
+
+def _run_post_analysis(
+    out_dir: Path,
+    h5_path: Path,
+    analyze_h5: Optional[str],
+    rl_start_frame: Optional[float],
+    signal_source: str,
+) -> None:
+    """调用 scripts.analyze_closed_loop 生成 HTML + JSON 分析报告。"""
+    closed_loop_h5 = Path(analyze_h5) if analyze_h5 else h5_path
+    if not closed_loop_h5.exists():
+        print(f"[online] Post-analysis skipped: H5 not found ({closed_loop_h5})")
+        return
+
+    try:
+        from sac.analyze_closed_loop import analyze_closed_loop
+    except ImportError:
+        print("[online] Post-analysis skipped: cannot import analyze_closed_loop")
+        return
+
+    print(f"[online] Running post-analysis on {closed_loop_h5} ...")
+    try:
+        html_path = analyze_closed_loop(
+            out_dir=out_dir,
+            closed_loop_h5=closed_loop_h5,
+            output_dir=out_dir / "analysis",
+            rl_start_frame=rl_start_frame,
+            signal_source=signal_source,
+        )
+        print(f"[online] Post-analysis complete: {html_path}")
+    except Exception as exc:
+        print(f"[online] Post-analysis failed (non-fatal): {exc}")
+
+
+# ============================================================
 # 最小测试入口
 # ============================================================
 
 if __name__ == "__main__":
     summary = run_online_workflow(
         h5_path=Path("data/Raw_Data/20260316_immobile_OptoAct_AWCON/w4/data_loader_saved.h5"),
-        out_dir=Path("outputs/online_worker_test"),
+        out_dir=Path("outputs/closed_loop_test"),
         mode="dummy",
         limit_frames=0,
     )
