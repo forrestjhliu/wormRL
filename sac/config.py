@@ -82,12 +82,15 @@ class TrainConfig:
     denoise_savgol_polyorder: int = 3
 
 
+DEFAULT_TRAIN_CONFIG = TrainConfig()
+
+
 def add_train_args(ap: argparse.ArgumentParser, defaults: Optional[TrainConfig] = None) -> None:
     """
     Build CLI from TrainConfig defaults.
     This keeps parser defaults aligned with config.py.
     """
-    cfg = defaults or TrainConfig()
+    cfg = defaults or DEFAULT_TRAIN_CONFIG
 
     ap.add_argument("--h5_path", type=str, default=cfg.h5_path)
     ap.add_argument("--signal_source", "--signal-source", type=str, default=cfg.signal_source, choices=SIGNAL_SOURCE_CHOICES)

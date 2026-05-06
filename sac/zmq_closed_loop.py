@@ -17,7 +17,7 @@ import zmq
 
 # ---- sac-package imports ----
 try:
-    from .config import DEFAULT_SIGNAL_SOURCE, SIGNAL_SOURCE_CHOICES, TrainConfig
+    from .config import DEFAULT_TRAIN_CONFIG, SIGNAL_SOURCE_CHOICES, TrainConfig
     from .data_utils import OnlineFeatureProjector, load_offline_neuron_ids
     from .mainline_replay import (
         compute_binary_metrics,
@@ -28,7 +28,7 @@ try:
     )
     from .train_sac import resolve_device, train_sac_from_arrays
 except ImportError:
-    from config import DEFAULT_SIGNAL_SOURCE, SIGNAL_SOURCE_CHOICES, TrainConfig
+    from config import DEFAULT_TRAIN_CONFIG, SIGNAL_SOURCE_CHOICES, TrainConfig
     from data_utils import OnlineFeatureProjector, load_offline_neuron_ids
     from mainline_replay import (
         compute_binary_metrics,
@@ -64,41 +64,42 @@ def run_online_workflow(
     zmq_host: str = "127.0.0.1",
     zmq_port: int = 33091,
     # data / split
-    signal_source: str = DEFAULT_SIGNAL_SOURCE,
+    signal_source: str = DEFAULT_TRAIN_CONFIG.signal_source,
     split_ratio: float = 0.70,
     limit_frames: int = 0,
     # training
-    device: str = "auto",
-    seed: int = 0,
-    pca_dim: int = 6,
-    stack_frames: int = 5,
-    updates: int = 16000,
-    batch_size: int = 128,
-    warmup_samples: int = 1024,
-    replay_size: int = 200000,
-    ensemble_n: int = 20,
-    eval_every: int = 500,
-    hidden: int = 64,
-    gamma: float = 0.99,
-    tau: float = 0.005,
-    lr_actor: float = 3e-4,
-    lr_critic: float = 3e-4,
-    lr_alpha: float = 3e-4,
-    target_entropy: float = 0.45,
-    reward_on_action_only: bool = True,
-    reward_clip: float = 5.0,
-    target_mode: str = "mean_last",
-    target_index: Optional[int] = None,
-    target_file: Optional[str] = None,
+    device: str = DEFAULT_TRAIN_CONFIG.device,
+    seed: int = DEFAULT_TRAIN_CONFIG.seed,
+    pca_dim: int = DEFAULT_TRAIN_CONFIG.pca_dim,
+    stack_frames: int = DEFAULT_TRAIN_CONFIG.stack_frames,
+    updates: int = DEFAULT_TRAIN_CONFIG.updates,
+    batch_size: int = DEFAULT_TRAIN_CONFIG.batch_size,
+    warmup_samples: int = DEFAULT_TRAIN_CONFIG.warmup_samples,
+    replay_size: int = DEFAULT_TRAIN_CONFIG.replay_size,
+    ensemble_n: int = DEFAULT_TRAIN_CONFIG.ensemble_n,
+    eval_every: int = DEFAULT_TRAIN_CONFIG.eval_every,
+    hidden: int = DEFAULT_TRAIN_CONFIG.hidden,
+    gamma: float = DEFAULT_TRAIN_CONFIG.gamma,
+    tau: float = DEFAULT_TRAIN_CONFIG.tau,
+    lr_actor: float = DEFAULT_TRAIN_CONFIG.lr_actor,
+    lr_critic: float = DEFAULT_TRAIN_CONFIG.lr_critic,
+    lr_alpha: float = DEFAULT_TRAIN_CONFIG.lr_alpha,
+    target_entropy: float = DEFAULT_TRAIN_CONFIG.target_entropy,
+    reward_on_action_only: bool = DEFAULT_TRAIN_CONFIG.reward_on_action_only,
+    reward_clip: float = DEFAULT_TRAIN_CONFIG.reward_clip,
+    target_mode: str = DEFAULT_TRAIN_CONFIG.target_mode,
+    target_index: Optional[int] = DEFAULT_TRAIN_CONFIG.target_index,
+    target_file: Optional[str] = DEFAULT_TRAIN_CONFIG.target_file,
+    target_post_light_frames: int = DEFAULT_TRAIN_CONFIG.target_post_light_frames,
     # inference
     action_threshold: float = 0.5,
     checkpoint_subdir: str = "checkpoints",
     fill_policy: str = "carry",
     channel_index: int = 0,
-    denoise_enabled: bool = True,
-    denoise_median_kernel: int = 7,
-    denoise_savgol_window: int = 11,
-    denoise_savgol_polyorder: int = 3,
+    denoise_enabled: bool = DEFAULT_TRAIN_CONFIG.denoise_enabled,
+    denoise_median_kernel: int = DEFAULT_TRAIN_CONFIG.denoise_median_kernel,
+    denoise_savgol_window: int = DEFAULT_TRAIN_CONFIG.denoise_savgol_window,
+    denoise_savgol_polyorder: int = DEFAULT_TRAIN_CONFIG.denoise_savgol_polyorder,
     # real mode
     max_frames: int = 0,
     labjack_enabled: bool = False,
@@ -183,6 +184,7 @@ def run_online_workflow(
         reward_on_action_only=bool(reward_on_action_only), reward_clip=float(reward_clip),
         ensemble_n=int(ensemble_n), eval_every=int(eval_every),
         target_mode=str(target_mode), target_index=target_index, target_file=target_file,
+        target_post_light_frames=int(target_post_light_frames),
         denoise_enabled=False,
     )
     print(f"[online] Training SAC ensemble ({ensemble_n} agents, {updates} steps, device={device})...")

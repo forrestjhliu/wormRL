@@ -2,7 +2,9 @@
 # Edit at https://www.toptal.com/developers/gitignore?templates=visualstudiocode
 data/
 outputs/
-/theis
+thesis/
+scripts/
+
 
 rl_analysis_outputs/
 NOTES&TODOS.md

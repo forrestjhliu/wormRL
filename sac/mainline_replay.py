@@ -17,9 +17,7 @@ import torch
 try:
     from . import h5_to_zmq
     from .config import (
-        DEFAULT_SIGNAL_SOURCE,
-        DEFAULT_TARGET_MODE,
-        DEFAULT_TARGET_POST_LIGHT_FRAMES,
+        DEFAULT_TRAIN_CONFIG,
         SIGNAL_SOURCE_CHOICES,
         TrainConfig,
     )
@@ -39,9 +37,7 @@ try:
 except ImportError:
     import h5_to_zmq
     from config import (
-        DEFAULT_SIGNAL_SOURCE,
-        DEFAULT_TARGET_MODE,
-        DEFAULT_TARGET_POST_LIGHT_FRAMES,
+        DEFAULT_TRAIN_CONFIG,
         SIGNAL_SOURCE_CHOICES,
         TrainConfig,
     )
@@ -136,7 +132,11 @@ def load_ensemble_agents(
     target_entropy = float(cfg["target_entropy"])
     state_dim = int(pca_dim * stack_frames)
 
-    resolved_num_agents = int(cfg.get("ensemble_n", 20)) if num_agents is None else int(num_agents)
+    resolved_num_agents = (
+        int(cfg.get("ensemble_n", DEFAULT_TRAIN_CONFIG.ensemble_n))
+        if num_agents is None
+        else int(num_agents)
+    )
     if resolved_num_agents <= 0:
         raise ValueError(f"num_agents must be > 0, got {resolved_num_agents}")
 
@@ -176,7 +176,7 @@ def load_ensemble_agents(
         "hidden": hidden, "target_entropy": target_entropy,
         "num_agents": resolved_num_agents,
         "checkpoint_subdir": str(checkpoint_subdir),
-        "signal_source": str(cfg.get("signal_source", DEFAULT_SIGNAL_SOURCE)),
+        "signal_source": str(cfg.get("signal_source", DEFAULT_TRAIN_CONFIG.signal_source)),
         "loaded_checkpoints": loaded_ckpts,
     }
     return agents, meta
@@ -404,7 +404,7 @@ def run_train_zmq_split(
     out_dir: Path,
     *,
     # ZMQ generation
-    signal_source: str = DEFAULT_SIGNAL_SOURCE,
+    signal_source: str = DEFAULT_TRAIN_CONFIG.signal_source,
     signal_field: str = "all_raw_signals",
     output_channel_sources: Optional[str] = None,
     fill_missing: str = "nan",
@@ -419,34 +419,34 @@ def run_train_zmq_split(
     output_validation_html: Optional[Path] = None,
     output_pc_policy_html: Optional[Path] = None,
     # denoising
-    denoise_enabled: bool = True,
-    denoise_median_kernel: int = 7,
-    denoise_savgol_window: int = 11,
-    denoise_savgol_polyorder: int = 3,
+    denoise_enabled: bool = DEFAULT_TRAIN_CONFIG.denoise_enabled,
+    denoise_median_kernel: int = DEFAULT_TRAIN_CONFIG.denoise_median_kernel,
+    denoise_savgol_window: int = DEFAULT_TRAIN_CONFIG.denoise_savgol_window,
+    denoise_savgol_polyorder: int = DEFAULT_TRAIN_CONFIG.denoise_savgol_polyorder,
     # training (delegated to train_sac_from_arrays)
-    device: str = "auto",
-    seed: int = 0,
-    pca_dim: int = 6,
-    stack_frames: int = 5,
-    updates: int = 16000,
-    batch_size: int = 128,
-    warmup_samples: int = 1024,
-    replay_size: int = 200000,
-    ensemble_n: int = 20,
-    eval_every: int = 500,
-    hidden: int = 64,
-    gamma: float = 0.99,
-    tau: float = 0.005,
-    lr_actor: float = 3e-4,
-    lr_critic: float = 3e-4,
-    lr_alpha: float = 3e-4,
-    target_entropy: float = 0.45,
-    reward_on_action_only: bool = True,
-    reward_clip: float = 5.0,
-    target_mode: str = DEFAULT_TARGET_MODE,
-    target_index: Optional[int] = None,
-    target_file: Optional[str] = None,
-    target_post_light_frames: int = DEFAULT_TARGET_POST_LIGHT_FRAMES,
+    device: str = DEFAULT_TRAIN_CONFIG.device,
+    seed: int = DEFAULT_TRAIN_CONFIG.seed,
+    pca_dim: int = DEFAULT_TRAIN_CONFIG.pca_dim,
+    stack_frames: int = DEFAULT_TRAIN_CONFIG.stack_frames,
+    updates: int = DEFAULT_TRAIN_CONFIG.updates,
+    batch_size: int = DEFAULT_TRAIN_CONFIG.batch_size,
+    warmup_samples: int = DEFAULT_TRAIN_CONFIG.warmup_samples,
+    replay_size: int = DEFAULT_TRAIN_CONFIG.replay_size,
+    ensemble_n: int = DEFAULT_TRAIN_CONFIG.ensemble_n,
+    eval_every: int = DEFAULT_TRAIN_CONFIG.eval_every,
+    hidden: int = DEFAULT_TRAIN_CONFIG.hidden,
+    gamma: float = DEFAULT_TRAIN_CONFIG.gamma,
+    tau: float = DEFAULT_TRAIN_CONFIG.tau,
+    lr_actor: float = DEFAULT_TRAIN_CONFIG.lr_actor,
+    lr_critic: float = DEFAULT_TRAIN_CONFIG.lr_critic,
+    lr_alpha: float = DEFAULT_TRAIN_CONFIG.lr_alpha,
+    target_entropy: float = DEFAULT_TRAIN_CONFIG.target_entropy,
+    reward_on_action_only: bool = DEFAULT_TRAIN_CONFIG.reward_on_action_only,
+    reward_clip: float = DEFAULT_TRAIN_CONFIG.reward_clip,
+    target_mode: str = DEFAULT_TRAIN_CONFIG.target_mode,
+    target_index: Optional[int] = DEFAULT_TRAIN_CONFIG.target_index,
+    target_file: Optional[str] = DEFAULT_TRAIN_CONFIG.target_file,
+    target_post_light_frames: int = DEFAULT_TRAIN_CONFIG.target_post_light_frames,
     # prediction
     action_threshold: float = 0.5,
 ) -> Dict[str, Any]:
@@ -489,13 +489,13 @@ def run_train_zmq_split(
     --- Training (delegated to train_sac_from_arrays) ---
         device: "auto" | "cpu" | "cuda:0"
         seed: Random seed
-        pca_dim: PCA components (default 6)
-        stack_frames: Consecutive PCA frames stacked into one state (default 5)
-        updates: Total SAC training steps (default 16000)
+        pca_dim: PCA components (default from config.py TrainConfig)
+        stack_frames: Consecutive PCA frames stacked into one state (default from config.py TrainConfig)
+        updates: Total SAC training steps (default from config.py TrainConfig)
         batch_size: SGD batch size
         warmup_samples: Minimum replay samples before training
         replay_size: Replay buffer capacity
-        ensemble_n: Number of SAC agents in ensemble (default 20)
+        ensemble_n: Number of SAC agents in ensemble (default from config.py TrainConfig)
         eval_every: Steps between evaluation points
         hidden: MLP hidden layer size
         gamma: Discount factor
@@ -719,11 +719,11 @@ def run_checkpoint_replay(
     num_agents: Optional[int] = None,
     checkpoint_subdir: str = "checkpoints",
     fill_policy: str = "carry",
-    device: str = "auto",
-    denoise_enabled: bool = True,
-    denoise_median_kernel: int = 7,
-    denoise_savgol_window: int = 11,
-    denoise_savgol_polyorder: int = 3,
+    device: str = DEFAULT_TRAIN_CONFIG.device,
+    denoise_enabled: bool = DEFAULT_TRAIN_CONFIG.denoise_enabled,
+    denoise_median_kernel: int = DEFAULT_TRAIN_CONFIG.denoise_median_kernel,
+    denoise_savgol_window: int = DEFAULT_TRAIN_CONFIG.denoise_savgol_window,
+    denoise_savgol_polyorder: int = DEFAULT_TRAIN_CONFIG.denoise_savgol_polyorder,
 ) -> Dict[str, Any]:
     """Load trained SAC ensemble and replay ZMQ messages frame-by-frame.
 
@@ -783,7 +783,7 @@ def run_checkpoint_replay(
         device,
         checkpoint_subdir=checkpoint_subdir,
     )
-    signal_source = signal_source or agent_meta.get("signal_source", DEFAULT_SIGNAL_SOURCE)
+    signal_source = signal_source or agent_meta.get("signal_source", DEFAULT_TRAIN_CONFIG.signal_source)
     if signal_source not in SIGNAL_SOURCE_CHOICES:
         raise ValueError(f"signal_source must be one of {SIGNAL_SOURCE_CHOICES}, got {signal_source!r}")
 
