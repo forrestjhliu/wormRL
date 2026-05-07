@@ -17,7 +17,7 @@ import zmq
 
 # ---- sac-package imports ----
 try:
-    from .config import DEFAULT_TRAIN_CONFIG, SIGNAL_SOURCE_CHOICES, TrainConfig
+    from .config import DEFAULT_TRAIN_CONFIG, TrainConfig
     from .data_utils import OnlineFeatureProjector, load_offline_neuron_ids
     from .mainline_replay import (
         compute_binary_metrics,
@@ -25,10 +25,11 @@ try:
         generate_messages_from_h5,
         load_ensemble_agents,
         load_light_labels_for_frame_times,
+        messages_to_feature_matrix,
     )
     from .train_sac import resolve_device, train_sac_from_arrays
 except ImportError:
-    from config import DEFAULT_TRAIN_CONFIG, SIGNAL_SOURCE_CHOICES, TrainConfig
+    from config import DEFAULT_TRAIN_CONFIG, TrainConfig
     from data_utils import OnlineFeatureProjector, load_offline_neuron_ids
     from mainline_replay import (
         compute_binary_metrics,
@@ -36,6 +37,7 @@ except ImportError:
         generate_messages_from_h5,
         load_ensemble_agents,
         load_light_labels_for_frame_times,
+        messages_to_feature_matrix,
     )
     from train_sac import resolve_device, train_sac_from_arrays
 
@@ -126,6 +128,7 @@ def run_online_workflow(
     if mode not in ("dummy", "real"):
         raise ValueError(f"mode must be 'dummy' or 'real', got {mode!r}")
 
+    t0 = time.time()
     device = resolve_device(device)
     h5_path = resolve_input_path(h5_path, "h5")
     out_dir = resolve_output_path(out_dir)
@@ -134,7 +137,6 @@ def run_online_workflow(
     # ---- 1. 生成 ZMQ 消息 + 构建特征矩阵 (训练与推理共用同一 channel) ----
     print(f"[online] Loading H5: {h5_path}")
     # 与 run_train_zmq_split 完全一致: H5 → ZMQ 消息 → 特征矩阵 → 降噪 → 训练
-    from sac.mainline_replay import messages_to_feature_matrix
     all_messages, _ = generate_messages_from_h5(
         h5_path=h5_path, signal_source=signal_source,
         signal_field="all_raw_signals", output_channel_sources="red,green,ratio",
@@ -247,6 +249,18 @@ def run_online_workflow(
     result["mode"] = mode
     result["out_dir"] = str(out_dir)
 
+    # 构建时间线摘要
+    timeline = {
+        "t_workflow_start_utc": t0,
+        "t_workflow_end_utc": time.time(),
+    }
+    if "t_start_utc" in result:
+        timeline["sac_t_start_utc"] = result["t_start_utc"]
+        timeline["sac_t_end_utc"] = result["t_end_utc"]
+        timeline["sac_elapsed_sec"] = result["elapsed_sec"]
+    result["timeline"] = timeline
+    print(f"[online] Timeline: {json.dumps(timeline, ensure_ascii=False, indent=2)}")
+
     # ---- 6. 闭环实验后分析 ----
     _run_post_analysis(
         out_dir=out_dir,
@@ -293,6 +307,8 @@ def _run_dummy_inference(
 
     # ---- 订阅推理 ----
     print(f"[dummy] Starting ZMQ subscriber...")
+    t_start_utc = time.time()
+    t_start_mono = time.monotonic()
     predictions = _subscribe_and_infer(
         agents=agents, projector=projector,
         action_threshold=action_threshold,
@@ -302,6 +318,7 @@ def _run_dummy_inference(
         verbose=True,
         labjack_enabled=labjack_enabled,
     )
+    t_end_utc = time.time()
 
     publisher_proc.join(timeout=5)
     if publisher_proc.is_alive():
@@ -331,7 +348,13 @@ def _run_dummy_inference(
           f"f1={metrics.get('f1', 'N/A')}")
 
     # 保存
-    result = {"predictions": [int(p) for p in predictions], "evaluation": metrics}
+    result = {
+        "t_start_utc": float(t_start_utc),
+        "t_end_utc": float(t_end_utc),
+        "elapsed_sec": float(time.monotonic() - t_start_mono),
+        "predictions": [int(p) for p in predictions],
+        "evaluation": metrics,
+    }
     result_path = out_dir / "online_dummy_result.json"
     ensure_parent(result_path)
     with result_path.open("w", encoding="utf-8") as f:
@@ -357,6 +380,8 @@ def _run_real_inference(
     print(f"[real] Connecting to ZMQ PUB at tcp://{zmq_host}:{zmq_port} ...")
     print(f"[real] max_frames={'∞' if max_frames <= 0 else max_frames}, labjack={labjack_enabled}")
 
+    t_start_utc = time.time()
+    t_start_mono = time.monotonic()
     actions = _subscribe_and_infer(
         agents=agents, projector=projector,
         action_threshold=action_threshold,
@@ -366,9 +391,16 @@ def _run_real_inference(
         verbose=True,
         labjack_enabled=labjack_enabled,
     )
+    t_end_utc = time.time()
 
-    return {"num_actions": len(actions), "action1_count": int(sum(1 for a in actions if a == 1)),
-            "actions": actions}
+    return {
+        "t_start_utc": float(t_start_utc),
+        "t_end_utc": float(t_end_utc),
+        "elapsed_sec": float(time.monotonic() - t_start_mono),
+        "num_actions": len(actions),
+        "action1_count": int(sum(1 for a in actions if a == 1)),
+        "actions": actions,
+    }
 
 
 # ============================================================
@@ -427,6 +459,7 @@ def _subscribe_and_infer(
         from utils.send_labjack_protocol import LabJackProtocolSender
         labjack_sender = LabJackProtocolSender()
         labjack_sender.connect()
+        labjack_sender.send_operations([labjack_sender.make_operation(0, [0, 0, 0, 0, 0, 0, 0, 0])])
         print(f"[subscriber] LabJack output enabled → {labjack_sender.endpoint}")
 
     ctx = zmq.Context.instance()
@@ -434,68 +467,75 @@ def _subscribe_and_infer(
     sock.setsockopt_string(zmq.SUBSCRIBE, "")
     sock.connect(f"tcp://{zmq_host}:{zmq_port}")
 
-    # 为期望帧数估算超时
+    # 为期望帧数估算超时; 无限模式使用阻塞接收
     if expected_frames:
         timeout_ms = int(expected_frames * 40 + timeout_extra_sec * 1000)
         sock.setsockopt(zmq.RCVTIMEO, timeout_ms)
     else:
-        sock.setsockopt(zmq.RCVTIMEO, 2000)
+        sock.setsockopt(zmq.RCVTIMEO, -1)
 
     actions: List[int] = []
     frame_count = 0
     state_ready_count = 0
 
     print(f"[subscriber] Listening on tcp://{zmq_host}:{zmq_port} ...")
-    while True:
-        if expected_frames and frame_count >= expected_frames:
-            break
+    try:
+        while True:
+            if expected_frames and frame_count >= expected_frames:
+                break
 
-        try:
-            msg = sock.recv_pyobj()
-        except zmq.Again:
-            print(f"[subscriber] Timeout after {frame_count} frames. Stopping.")
-            break
+            try:
+                msg = sock.recv_pyobj()
+            except zmq.Again:
+                print(f"[subscriber] Timeout after {frame_count} frames. Stopping.")
+                break
 
-        if msg is None:
-            print(f"[subscriber] Received stop signal. Total frames: {frame_count}")
-            break
+            if msg is None:
+                print(f"[subscriber] Received stop signal. Total frames: {frame_count}")
+                break
 
-        if not isinstance(msg, dict):
-            continue
+            if not isinstance(msg, dict):
+                continue
 
-        frame_count += 1
-        state, stats = projector.frame_to_state(msg)
+            frame_count += 1
+            state, stats = projector.frame_to_state(msg)
 
-        if state is None:
-            action = -1
-            p_action1 = 0.0
-        else:
-            state_ready_count += 1
-            action, p_action1 = ensemble_action(agents, state, threshold=float(action_threshold))
+            if state is None:
+                action = -1
+                p_action1 = 0.0
+            else:
+                state_ready_count += 1
+                action, p_action1 = ensemble_action(agents, state, threshold=float(action_threshold))
 
-        actions.append(action)
+            actions.append(action)
 
-        # LabJack 输出: 每个 action=1 独立发送指令
-        if labjack_sender is not None and action == 1:
+            # LabJack 输出: 每个 action=1 独立发送指令
+            if labjack_sender is not None and action == 1:
+                labjack_sender.send_operations([
+                    labjack_sender.make_operation(1000, [0, 0, 0, 0, 0, 0, 0, 1]),
+                    labjack_sender.make_operation(0, [0, 0, 0, 0, 0, 0, 0, 0]),
+                ])
+                print(f"[subscriber] frame={frame_count:5d}  >>> LIGHT ON (channel 7, 1000ms) <<<")
+
+            if verbose and state is not None:
+                print(f"[subscriber] frame={frame_count:5d}  "
+                    f"p(light)={p_action1:.4f}  action={action}  "
+                    f"coverage={stats['coverage_ratio']:.2f}")
+
+            if frame_count % 100 == 0 and not verbose:
+                print(f"[subscriber] {frame_count} frames received, "
+                    f"{state_ready_count} state-ready, "
+                    f"action1_ratio={sum(1 for a in actions if a == 1) / max(1, len(actions)):.3f}")
+
+    except KeyboardInterrupt:
+        print(f"[subscriber] Interrupted after {frame_count} frames. Stopping.")
+    finally:
+        sock.close()
+        if labjack_sender is not None:
             labjack_sender.send_operations([
-                labjack_sender.make_operation(1000, [0, 0, 0, 0, 0, 0, 0, 1]),
                 labjack_sender.make_operation(0, [0, 0, 0, 0, 0, 0, 0, 0]),
             ])
-            print(f"[subscriber] frame={frame_count:5d}  >>> LIGHT ON (channel 7, 1000ms) <<<")
-
-        if verbose and state is not None:
-            print(f"[subscriber] frame={frame_count:5d}  "
-                  f"p(light)={p_action1:.4f}  action={action}  "
-                  f"coverage={stats['coverage_ratio']:.2f}")
-
-        if frame_count % 100 == 0 and not verbose:
-            print(f"[subscriber] {frame_count} frames received, "
-                  f"{state_ready_count} state-ready, "
-                  f"action1_ratio={sum(1 for a in actions if a == 1) / max(1, len(actions)):.3f}")
-
-    sock.close()
-    if labjack_sender is not None:
-        labjack_sender.close()
+            labjack_sender.close()
     print(f"[subscriber] Done. {frame_count} frames, {state_ready_count} state-ready, "
           f"action1_count={sum(1 for a in actions if a == 1)}")
     return actions
@@ -544,9 +584,18 @@ def _run_post_analysis(
 
 if __name__ == "__main__":
     summary = run_online_workflow(
-        h5_path=Path("data/Raw_Data/20260316_immobile_OptoAct_AWCON/w4/data_loader_saved.h5"),
-        out_dir=Path("outputs/closed_loop_test"),
-        mode="dummy",
-        limit_frames=0,
+        h5_path=Path(DEFAULT_TRAIN_CONFIG.h5_path),
+        out_dir=Path("outputs/closed_loop_real"),
+        mode="real",
+        zmq_host="127.0.0.1",
+        zmq_port=33091,
+        signal_source=DEFAULT_TRAIN_CONFIG.signal_source,
+        channel_index=1,
+        max_frames=0,
+        labjack_enabled=True,
+        updates=DEFAULT_TRAIN_CONFIG.updates,
+        ensemble_n=DEFAULT_TRAIN_CONFIG.ensemble_n,
+        device=DEFAULT_TRAIN_CONFIG.device,
+        analyze_h5=None,
     )
-    print(f"Done. Eval: {summary.get('evaluation', {})}")
+    print(f"Done. Summary keys: {sorted(summary.keys())}")
