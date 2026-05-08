@@ -14,8 +14,6 @@ SIGNAL_SOURCE_CHOICES = ("green", "red", "ratio")
 DEFAULT_SIGNAL_SOURCE = "green"
 DEFAULT_TARGET_POST_LIGHT_FRAMES: int = 3
 
-# 统一的目标熵常量 = ln(2) * 0.98 ≈ 0.68
-# DiscreteSACAgent、VectorizedSACEnsemble、TrainConfig 共用此值
 DEFAULT_TARGET_ENTROPY: float = 0.4
 
 
@@ -59,7 +57,7 @@ class TrainConfig:
 
     reward_on_action_only: bool = True
     reward_clip: float = 5.0
-    action_penalty_lambda: float = 0.5
+    action_penalty_lambda: float = 4
 
     ensemble_n: int = 2
     eval_every: int = 500

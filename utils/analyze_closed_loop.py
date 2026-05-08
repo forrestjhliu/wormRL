@@ -1,7 +1,7 @@
 """Analyze a full closed-loop H5 recording and write an interactive report.
 
-Edit PATH, TRAIN_CUTOFF_TIME, and RL_INFERENCE_START_TIME for a new experiment.
-PATH points to an experiment folder and the script has no command-line interface.
+All parameters are imported from sac.config.AnalyzeConfig.
+Edit sac/config.py to change experiment paths, cutoff times, etc.
 """
 
 from __future__ import annotations
@@ -12,29 +12,38 @@ from pathlib import Path
 from typing import Any
 
 import h5py
+
 import numpy as np
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 from sklearn.decomposition import PCA
 
+try:
+    from sac.config import DEFAULT_TRAIN_CONFIG as _train_cfg
+except ImportError:
+    import sys as _sys
+    PROJECT_ROOT = Path(__file__).resolve().parents[1]
+    if str(PROJECT_ROOT) not in _sys.path:
+        _sys.path.insert(0, str(PROJECT_ROOT))
+    from sac.config import DEFAULT_TRAIN_CONFIG as _train_cfg
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-PATH = PROJECT_ROOT / r"outputs\closed_loop_data\20260507_w3"
-TRAIN_CUTOFF_TIME = 1478.0
-RL_INFERENCE_START_TIME = 1896
 
+# w4 1397.0, 2009.0
+# w5 1270.0, 1770.0
 
-SIGNAL_SOURCE = "green"
-SIGNAL_FIELD = "smoothed_signals"
-TARGET_MODE = "post_light_mean"
-PCA_DIM = 6
-STACK_FRAMES = 5
-TARGET_POST_LIGHT_FRAMES = 3
-REWARD_HORIZON = 3
-DIST_ROLLING_WINDOW = 25
-EVENT_BEFORE_FRAMES = 3
-EVENT_AFTER_FRAMES = 5
-LAG_SWEEP_MAX_FRAMES = 60
+_EXPERIMENT_PATH = PROJECT_ROOT / r"outputs\closed_loop_data\20260507_w4"
+_TRAIN_CUTOFF_TIME = 1397.0
+_RL_INFERENCE_START_TIME = 2009.0
+
+# Analysis-specific constants (not in TrainConfig)
+_SIGNAL_FIELD = "smoothed_signals"
+_REWARD_HORIZON = 3
+_DIST_ROLLING_WINDOW = 25
+_EVENT_BEFORE_FRAMES = 3
+_EVENT_AFTER_FRAMES = 5
+_LAG_SWEEP_MAX_FRAMES = 60
+
 PC_COLORS = ("#2563eb", "#dc2626", "#16a34a", "#7c3aed", "#f59e0b", "#0891b2")
 PHASE_LABELS = {
     "train/pre-RL": "data collection",
@@ -109,33 +118,38 @@ def parse_number(value: Any) -> float | None:
     return value_f if np.isfinite(value_f) else None
 
 
-def manual_boundaries(times: np.ndarray) -> tuple[int, float, float, dict[str, Any]]:
-    train_cutoff_frame = parse_number(TRAIN_CUTOFF_TIME)
-    rl_start_frame = parse_number(RL_INFERENCE_START_TIME)
+def manual_boundaries(
+    times: np.ndarray,
+    train_cutoff_time: float,
+    rl_start_time: float,
+    stack_frames: int,
+) -> tuple[int, float, float, dict[str, Any]]:
+    train_cutoff_frame = parse_number(train_cutoff_time)
+    rl_start_frame = parse_number(rl_start_time)
     if train_cutoff_frame is None:
-        raise ValueError("Please set TRAIN_CUTOFF_TIME at the top of this file.")
+        raise ValueError("Please set _TRAIN_CUTOFF_TIME at the top of this file.")
     if rl_start_frame is None:
-        raise ValueError("Please set RL_INFERENCE_START_TIME at the top of this file.")
+        raise ValueError("Please set _RL_INFERENCE_START_TIME at the top of this file.")
     if rl_start_frame < train_cutoff_frame:
         raise ValueError(
-            "RL_INFERENCE_START_TIME must be greater than or equal to TRAIN_CUTOFF_TIME."
+            "_RL_INFERENCE_START_TIME must be greater than or equal to _TRAIN_CUTOFF_TIME."
         )
     if train_cutoff_frame < float(times[0]) or train_cutoff_frame > float(times[-1]):
         raise ValueError(
-            f"TRAIN_CUTOFF_TIME={train_cutoff_frame} is outside the recording time range "
+            f"_TRAIN_CUTOFF_TIME={train_cutoff_frame} is outside the recording time range "
             f"[{float(times[0])}, {float(times[-1])}]."
         )
     if rl_start_frame < float(times[0]) or rl_start_frame > float(times[-1]):
         raise ValueError(
-            f"RL_INFERENCE_START_TIME={rl_start_frame} is outside the recording time range "
+            f"_RL_INFERENCE_START_TIME={rl_start_frame} is outside the recording time range "
             f"[{float(times[0])}, {float(times[-1])}]."
         )
 
     training_frames = int(np.searchsorted(times, train_cutoff_frame, side="right"))
-    if training_frames < STACK_FRAMES + 1:
+    if training_frames < stack_frames + 1:
         raise ValueError(
-            f"TRAIN_CUTOFF_TIME={train_cutoff_frame} leaves only {training_frames} "
-            f"training frames; need at least {STACK_FRAMES + 1}."
+            f"_TRAIN_CUTOFF_TIME={train_cutoff_frame} leaves only {training_frames} "
+            f"training frames; need at least {stack_frames + 1}."
         )
     metadata = {
         "boundary_source": "manual_constants",
@@ -147,8 +161,8 @@ def manual_boundaries(times: np.ndarray) -> tuple[int, float, float, dict[str, A
 
 def load_signal_matrix(
     h5_path: Path,
-    source: str = SIGNAL_SOURCE,
-    signal_field: str = SIGNAL_FIELD,
+    source: str = "green",
+    signal_field: str = "smoothed_signals",
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     pivot_key = f"data_loader/dataframes/{source}/pivots/{signal_field}"
     table_key = f"data_loader/dataframes/{source}/ori_dataframe/table"
@@ -245,7 +259,7 @@ def choose_post_light_mean_target(
     if light_idx.size == 0:
         raise ValueError("target_mode=post_light_mean found no light-on frames in training data.")
 
-    offsets = np.arange(1, TARGET_POST_LIGHT_FRAMES + 1, dtype=np.int64)
+    offsets = np.arange(1, _train_cfg.target_post_light_frames + 1, dtype=np.int64)
     target_indices = (light_idx[:, None] + offsets[None, :]).reshape(-1)
     target_indices = np.unique(target_indices[(target_indices >= 0) & (target_indices < limit)])
     target_indices = target_indices[valid_mask[target_indices]]
@@ -253,16 +267,16 @@ def choose_post_light_mean_target(
         raise ValueError("target_mode=post_light_mean found no valid post-light states.")
 
     metadata = {
-        "target_mode": TARGET_MODE,
+        "target_mode": _train_cfg.target_mode,
         "target_description": (
             "Mean of valid stacked training states 1..3 frames after light-on frames."
         ),
-        "target_post_light_frames": TARGET_POST_LIGHT_FRAMES,
+        "target_post_light_frames": _train_cfg.target_post_light_frames,
         "target_indices": target_indices.astype(int).tolist(),
         "target_frame_times": train_times[target_indices].astype(float).tolist(),
         "target_sample_count": int(target_indices.shape[0]),
         "target_stack_frame_time_span": [
-            float(train_times[max(0, int(target_indices[0]) - STACK_FRAMES + 1)]),
+            float(train_times[max(0, int(target_indices[0]) - _train_cfg.stack_frames + 1)]),
             float(train_times[int(target_indices[-1])]),
         ],
         "light_on_training_frames": int(light_idx.shape[0]),
@@ -339,9 +353,9 @@ def event_effect_table(
         start_idx = int(np.searchsorted(times, start_f, side="left"))
         end_idx = int(np.searchsorted(times, float(end), side="right") - 1)
 
-        before = window_mean(dist, range(start_idx - EVENT_BEFORE_FRAMES, start_idx))
+        before = window_mean(dist, range(start_idx - _EVENT_BEFORE_FRAMES, start_idx))
         during = window_mean(dist, range(start_idx, end_idx + 1))
-        after = window_mean(dist, range(end_idx + 1, end_idx + 1 + EVENT_AFTER_FRAMES))
+        after = window_mean(dist, range(end_idx + 1, end_idx + 1 + _EVENT_AFTER_FRAMES))
         during_values = dist[start_idx : end_idx + 1] if start_idx <= end_idx else np.asarray([])
         finite_during = during_values[np.isfinite(during_values)]
         min_during = float(finite_during.min()) if finite_during.size else float("nan")
@@ -379,7 +393,7 @@ def lag_sweep_by_phase(
     train_cutoff_frame: float,
     rl_start_frame: float,
 ) -> dict[str, Any]:
-    lags = np.arange(0, LAG_SWEEP_MAX_FRAMES + 1, dtype=np.int64)
+    lags = np.arange(0, _LAG_SWEEP_MAX_FRAMES + 1, dtype=np.int64)
     phases = ("train/pre-RL", "RL test")
     raw = {
         phase: {
@@ -394,7 +408,7 @@ def lag_sweep_by_phase(
         if phase not in raw:
             continue
         start_idx = int(np.searchsorted(times, float(start), side="left"))
-        before = window_mean(dist, range(start_idx - EVENT_BEFORE_FRAMES, start_idx))
+        before = window_mean(dist, range(start_idx - _EVENT_BEFORE_FRAMES, start_idx))
         for lag_idx, lag in enumerate(lags.tolist()):
             idx = start_idx + int(lag)
             if 0 <= idx < dist.shape[0] and np.isfinite(dist[idx]):
@@ -405,7 +419,7 @@ def lag_sweep_by_phase(
 
     result: dict[str, Any] = {
         "reference": "light_start_plus_lag",
-        "max_lag": LAG_SWEEP_MAX_FRAMES,
+        "max_lag": _LAG_SWEEP_MAX_FRAMES,
         "lags": lags.astype(int).tolist(),
         "phases": {},
     }
@@ -626,23 +640,36 @@ def metric_values(event_rows: list[dict[str, Any]]) -> dict[str, Any]:
 def metric_line(metrics: dict[str, Any]) -> str:
     mean_improvement = metrics.get("rl_mean_improvement")
     positive_ratio = metrics.get("rl_positive_improvement_ratio")
+    disc_return = metrics.get("rl_discounted_return")
     if mean_improvement is None or positive_ratio is None:
         return "RL positive improvement ratio=N/A; RL mean improvement=N/A"
-    return (
-        f"RL positive improvement ratio={positive_ratio:.1%}; "
-        f"RL mean improvement={mean_improvement:.4f}"
-    )
+    parts = [
+        f"RL positive improvement ratio={positive_ratio:.1%}",
+        f"RL mean improvement={mean_improvement:.4f}",
+    ]
+    if disc_return is not None:
+        parts.append(f"RL discounted return={disc_return:.4f}")
+    return "; ".join(parts)
 
 
 def metric_title_lines(metrics: dict[str, Any]) -> str:
     mean_improvement = metrics.get("rl_mean_improvement")
     positive_ratio = metrics.get("rl_positive_improvement_ratio")
-    if mean_improvement is None or positive_ratio is None:
+    disc_return = metrics.get("rl_discounted_return")
+    disc_return_avg = metrics.get("rl_discounted_return_avg")
+    lines: list[str] = []
+    if mean_improvement is not None:
+        lines.append(f"RL improvement mean: {mean_improvement:.4f}")
+    if positive_ratio is not None:
+        lines.append(f"RL positive improvement ratio: {positive_ratio:.1%}")
+    if disc_return is not None and disc_return_avg is not None:
+        lines.append(
+            f"RL discounted return: {disc_return:.4f}  |  "
+            f"avg: {disc_return_avg:.4f}"
+        )
+    if not lines:
         return "RL improvement mean: N/A<br>RL positive improvement ratio: N/A"
-    return (
-        f"RL improvement mean: {mean_improvement:.4f}<br>"
-        f"RL positive improvement ratio: {positive_ratio:.1%}"
-    )
+    return "<br>".join(lines)
 
 
 def build_summary(
@@ -662,6 +689,7 @@ def build_summary(
     lag_data: dict[str, Any],
     dist: np.ndarray,
     improvement_h: np.ndarray,
+    light: np.ndarray,
 ) -> dict[str, Any]:
     phases = phase_array(times, train_cutoff_frame, rl_start_frame)
     metrics = metric_values(event_rows)
@@ -692,17 +720,32 @@ def build_summary(
         }
 
     improvement_values = improvement_h[np.isfinite(improvement_h)]
+
+    # Discounted return over RL test period
+    action_mask = light > 0.5
+    gated_reward = np.where(action_mask & np.isfinite(improvement_h), improvement_h, 0.0)
+    rl_ret_mask = phases == "RL test"
+    rl_ret_idx = np.flatnonzero(rl_ret_mask & np.isfinite(gated_reward))
+    if rl_ret_idx.size > 0:
+        t0 = int(rl_ret_idx[0])
+        discounts = np.power(_train_cfg.gamma, (rl_ret_idx - t0).astype(np.float64))
+        disc_return = float(np.sum(gated_reward[rl_ret_idx] * discounts))
+        disc_return_avg = disc_return / float(rl_ret_idx.size)
+    else:
+        disc_return = 0.0
+        disc_return_avg = 0.0
+
     return {
         "summary": {
             "input_html": input_html,
             "source_h5": h5_path,
             "output_html": html_out,
             "summary_json": json_out,
-            "signal_source": SIGNAL_SOURCE,
-            "signal_field": SIGNAL_FIELD,
-            "target_mode": TARGET_MODE,
-            "pca_dim": PCA_DIM,
-            "stack_frames": STACK_FRAMES,
+            "signal_source": _train_cfg.signal_source,
+            "signal_field": _SIGNAL_FIELD,
+            "target_mode": _train_cfg.target_mode,
+            "pca_dim": _train_cfg.pca_dim,
+            "stack_frames": _train_cfg.stack_frames,
             "training_frames": int(training_frames),
             "train_cutoff_frame": float(train_cutoff_frame),
             "rl_test_start_frame": float(rl_start_frame),
@@ -716,11 +759,17 @@ def build_summary(
             "events": events_by_phase,
             "distance": distance_by_phase,
             "reward_like_improvement": {
-                "definition": f"distance[t] - distance[t + {REWARD_HORIZON}]",
+                "definition": f"distance[t] - distance[t + {_REWARD_HORIZON}]",
                 "mean": float(np.mean(improvement_values)) if improvement_values.size else None,
             },
+            "discounted_return": {
+                "definition": f"G = sum gamma^t * r_t, gamma={_train_cfg.gamma}, action-gated",
+                "cumulative": disc_return,
+                "average_per_frame": disc_return_avg,
+                "rl_test_frames": int(rl_ret_idx.size) if rl_ret_idx.size > 0 else 0,
+            },
             "pca_explained_variance_percent": (
-                pca.explained_variance_ratio_[:PCA_DIM].astype(np.float32) * 100.0
+                pca.explained_variance_ratio_[:_train_cfg.pca_dim].astype(np.float32) * 100.0
             ).astype(float).tolist(),
             **target_metadata,
         },
@@ -790,7 +839,7 @@ def build_html(
         add_phase_vline(fig, train_cutoff_frame, row, "training", "#f59e0b")
         add_phase_vline(fig, rl_start_frame, row, "inference", "#dc2626")
 
-    for pc_idx in range(PCA_DIM):
+    for pc_idx in range(_train_cfg.pca_dim):
         color = PC_COLORS[pc_idx % len(PC_COLORS)]
         pc_name = f"PC{pc_idx + 1}"
         customdata = np.column_stack(
@@ -838,7 +887,7 @@ def build_html(
             range=[float(pc_y.min() - 1.0), float(pc_y.max() + 1.0)],
             tickmode="array",
             tickvals=pc_offsets.astype(float).tolist(),
-            ticktext=[f"PC{i + 1}" for i in range(PCA_DIM)],
+            ticktext=[f"PC{i + 1}" for i in range(_train_cfg.pca_dim)],
             row=1,
             col=1,
         )
@@ -938,7 +987,7 @@ def build_html(
             y=dist_ma,
             mode="lines",
             line={"color": "#0f172a", "width": 2.1},
-            name=f"distance rolling mean ({DIST_ROLLING_WINDOW})",
+            name=f"distance rolling mean ({_DIST_ROLLING_WINDOW})",
             hovertemplate="frame=%{x:.0f}<br>rolling distance=%{y:.4f}<extra></extra>",
         ),
         row=5,
@@ -1093,7 +1142,7 @@ def build_html(
             "text": (
                 "Closed-loop target-state and policy-effect report<br>"
                 f"<sup>{metric_title_lines(metrics)}</sup><br>"
-                f"<sup>target={TARGET_MODE}; PCA={PCA_DIM}; stack={STACK_FRAMES}; "
+                f"<sup>target={_train_cfg.target_mode}; PCA={_train_cfg.pca_dim}; stack={_train_cfg.stack_frames}; "
                 f"inference starts at frame {rl_start_frame:.0f}</sup>"
             ),
             "x": 0.02,
@@ -1105,7 +1154,7 @@ def build_html(
         hoverlabel={"font_size": 13},
         height=3600,
         width=1720,
-        margin={"l": 82, "r": 360, "t": 145, "b": 70},
+        margin={"l": 82, "r": 360, "t": 200, "b": 70},
         **legend_layout,
         scene={
             "xaxis_title": "PC1",
@@ -1136,7 +1185,7 @@ def build_html(
 
 
 def build_report() -> dict[str, Any]:
-    experiment_path = PATH
+    experiment_path = _EXPERIMENT_PATH
     if not experiment_path.is_absolute():
         experiment_path = PROJECT_ROOT / experiment_path
     if not experiment_path.exists():
@@ -1160,44 +1209,65 @@ def build_report() -> dict[str, Any]:
 
     times, ids, signal, intervals = load_signal_matrix(h5_path)
     training_frames, train_cutoff_frame, rl_start_frame, boundary_metadata = manual_boundaries(
-        times
+        times,
+        train_cutoff_time=_TRAIN_CUTOFF_TIME,
+        rl_start_time=_RL_INFERENCE_START_TIME,
+        stack_frames=_train_cfg.stack_frames,
     )
     print(
         "[analyze] loaded "
         f"{signal.shape[0]} frames x {signal.shape[1]} neurons; "
         f"training_cutoff={train_cutoff_frame:.3f}; "
-        f"training_frames={training_frames}; inference_start={rl_start_frame:.3f}"
+        f"inference_start={rl_start_frame:.3f}"
     )
 
     train_signal = signal[:training_frames]
     light = build_light_vector(times, intervals)
     train_light = light[:training_frames]
 
-    pca = PCA(n_components=PCA_DIM, random_state=0)
+    pca = PCA(n_components=_train_cfg.pca_dim, random_state=0)
     train_z = pca.fit_transform(train_signal).astype(np.float32)
     full_z = pca.transform(signal).astype(np.float32)
 
-    train_states = build_stacked_states(train_z, STACK_FRAMES)
-    full_states = build_stacked_states(full_z, STACK_FRAMES)
+    train_states = build_stacked_states(train_z, _train_cfg.stack_frames)
+    full_states = build_stacked_states(full_z, _train_cfg.stack_frames)
     target, target_metadata = choose_post_light_mean_target(
         times[:training_frames], train_states, train_light
     )
 
     dist = distance_to_target(full_states, target)
-    dist_ma = rolling_mean(dist, DIST_ROLLING_WINDOW)
-    improvement_h = reward_like_improvement(dist, REWARD_HORIZON)
+    dist_ma = rolling_mean(dist, _DIST_ROLLING_WINDOW)
+    improvement_h = reward_like_improvement(dist, _REWARD_HORIZON)
     pop_mean = np.nanmean(signal, axis=1).astype(np.float32)
+
+    # Discounted return (RL objective: G = sum gamma^t * r_t)
+    gated_reward = np.where(
+        (light > 0.5) & np.isfinite(improvement_h), improvement_h, 0.0
+    )
+    rl_mask = times >= rl_start_frame
+    rl_idx = np.flatnonzero(rl_mask & np.isfinite(gated_reward))
+    if rl_idx.size > 0:
+        t0 = int(rl_idx[0])
+        discounts = np.power(_train_cfg.gamma, (rl_idx - t0).astype(np.float64))
+        rl_discounted_return = float(np.sum(gated_reward[rl_idx] * discounts))
+        rl_discounted_return_avg = rl_discounted_return / float(rl_idx.size)
+    else:
+        rl_discounted_return = 0.0
+        rl_discounted_return_avg = 0.0
+
     event_rows = event_effect_table(times, intervals, dist, train_cutoff_frame, rl_start_frame)
     lag_data = lag_sweep_by_phase(times, intervals, dist, train_cutoff_frame, rl_start_frame)
     metrics = metric_values(event_rows)
+    metrics["rl_discounted_return"] = rl_discounted_return
+    metrics["rl_discounted_return_avg"] = rl_discounted_return_avg
 
-    target_matrix = target.reshape(STACK_FRAMES, PCA_DIM)
+    target_matrix = target.reshape(_train_cfg.stack_frames, _train_cfg.pca_dim)
     target_current = target_matrix[-1]
-    pc_scores = full_z[:, :PCA_DIM]
+    pc_scores = full_z[:, :_train_cfg.pca_dim]
     pc_shifted, target_shifted, _pc_centers, pc_offsets, _pc_y_offset = build_pc_waterfall(
         pc_scores, target_current
     )
-    pca_variance_percent = pca.explained_variance_ratio_[:PCA_DIM].astype(np.float32) * 100.0
+    pca_variance_percent = pca.explained_variance_ratio_[:_train_cfg.pca_dim].astype(np.float32) * 100.0
 
     build_html(
         html_out=html_out,
@@ -1238,6 +1308,7 @@ def build_report() -> dict[str, Any]:
         lag_data=lag_data,
         dist=dist,
         improvement_h=improvement_h,
+        light=light,
     )
     json_out.write_text(json.dumps(json_safe(payload), ensure_ascii=False, indent=2), encoding="utf-8")
 
