@@ -261,6 +261,14 @@ def run_online_workflow(
     result["timeline"] = timeline
     print(f"[online] Timeline: {json.dumps(timeline, ensure_ascii=False, indent=2)}")
 
+    # 保存推理结果到磁盘
+    result_file = "online_dummy_result.json" if mode == "dummy" else "online_real_result.json"
+    result_path = out_dir / result_file
+    ensure_parent(result_path)
+    with result_path.open("w", encoding="utf-8") as f:
+        json.dump(result, f, ensure_ascii=False, indent=2)
+    print(f"[online] Result saved to {result_path}")
+
     # ---- 6. 闭环实验后分析 ----
     _run_post_analysis(
         out_dir=out_dir,
