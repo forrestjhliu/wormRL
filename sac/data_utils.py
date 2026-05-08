@@ -267,39 +267,22 @@ def compute_reward_signal(
     horizon: int = DEFAULT_REWARD_HORIZON,
     normalize: bool = False,
     clip: float = 0.0,
+    action_penalty_lambda: float = 0.0,
 ) -> Tuple[np.ndarray, Dict[str, float]]:
     """
     统一的距离改进奖励信号计算。
 
     reward = d(t) - d(t + horizon)
-    即：当前状态到目标的距离减去 horizon 步后状态的距离。
-    距离减少（d_t < d_t3）→ 正奖励 = 状态在靠近目标。
+
+    若 action_penalty_lambda > 0，则对 action=1 的帧减去 lambda，
+    即 r = d(t) - d(t+H) - lambda * a，抑制不必要的打光。
 
     Parameters
     ----------
-    states : np.ndarray, shape (T, state_dim)
-        所有时间步的状态。
-    target : np.ndarray, shape (state_dim,)
-        目标状态向量。
-    action_mask : np.ndarray, optional, shape (T - horizon,)
-        二值掩码 (0/1)。若提供，奖励仅在 action_mask=1 时非零。
-        通常是实际记录的光刺激序列。
-    horizon : int
-        奖励视野，即向前看多少步计算距离改进。默认 DEFAULT_REWARD_HORIZON。
-    normalize : bool
-        若为 True，对奖励做 z-score 归一化（减均值除标准差）。
-        归一化使用 nanmean/nanstd，确保 NaN 不会污染统计量。
-    clip : float
-        若 > 0，对归一化后的奖励做 clip 到 [-clip, clip]。
-
-    Returns
-    -------
-    reward : np.ndarray, shape (T - horizon,)
-        奖励信号（可能含 NaN，表示无效状态对）。
-    stats : dict
-        包含 transitions、reward_mean、reward_std、reward_norm_mean、
-        reward_norm_std、start_index、end_index_exclusive 等统计量。
-        mean/std 使用 nanmean/nanstd 计算，忽略 NaN。
+    ...
+    action_penalty_lambda : float
+        打光惩罚系数。对 action=1 的帧在原始奖励中减去此值。
+        在 normalize 之前施加，单位与原始距离改进量一致。
     """
     states = np.asarray(states, dtype=np.float32)
     target = np.asarray(target, dtype=np.float32).reshape(-1)
@@ -342,6 +325,10 @@ def compute_reward_signal(
             )
         r = r * a
 
+    if action_penalty_lambda > 0 and action_mask is not None:
+        a_slice = a if a.shape[0] == r.shape[0] else a[start:end]
+        r = r - action_penalty_lambda * a_slice
+
     # 使用 nanmean/nanstd，确保 NaN 不污染统计量
     r_mean = float(np.nanmean(r))
     r_std = float(np.nanstd(r) + 1e-8)
@@ -372,6 +359,7 @@ def build_offline_replay(
     reward_on_action_only: bool,
     reward_clip: float,
     replay_size: int,
+    action_penalty_lambda: float = 0.0,
 ) -> Tuple[Replay, Dict[str, float]]:
     """基于离线轨迹构建经验回放，并完成 reward 归一化。"""
     states = states_t20
@@ -388,6 +376,7 @@ def build_offline_replay(
         action_mask=action_mask,
         normalize=True,
         clip=reward_clip if reward_clip > 0 else 0.0,
+        action_penalty_lambda=action_penalty_lambda,
     )
 
     # 重新获取有效的 start/end（compute_reward_signal 中已计算）
