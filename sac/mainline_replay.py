@@ -443,6 +443,7 @@ def run_train_zmq_split(
     target_entropy: float = DEFAULT_TRAIN_CONFIG.target_entropy,
     reward_on_action_only: bool = DEFAULT_TRAIN_CONFIG.reward_on_action_only,
     reward_clip: float = DEFAULT_TRAIN_CONFIG.reward_clip,
+    action_penalty_lambda: float = DEFAULT_TRAIN_CONFIG.action_penalty_lambda,
     target_mode: str = DEFAULT_TRAIN_CONFIG.target_mode,
     target_index: Optional[int] = DEFAULT_TRAIN_CONFIG.target_index,
     target_file: Optional[str] = DEFAULT_TRAIN_CONFIG.target_file,
@@ -504,6 +505,7 @@ def run_train_zmq_split(
         target_entropy: Target entropy for automatic alpha tuning
         reward_on_action_only: If True, zero reward when no recorded light stimulus
         reward_clip: Reward normalization clip bound
+        action_penalty_lambda: Penalty subtracted on recorded light-on frames before reward normalization
         target_mode: "post_light_mean" | "mean_last" | "from_index" | "from_file"
         target_index: Frame index for "from_index" mode
         target_file: .npy file for "from_file" mode
@@ -588,6 +590,7 @@ def run_train_zmq_split(
         lr_actor=float(lr_actor), lr_critic=float(lr_critic), lr_alpha=float(lr_alpha),
         hidden=int(hidden), target_entropy=float(target_entropy),
         reward_on_action_only=bool(reward_on_action_only), reward_clip=float(reward_clip),
+        action_penalty_lambda=float(action_penalty_lambda),
         ensemble_n=int(ensemble_n), eval_every=int(eval_every),
         target_mode=str(target_mode), target_index=target_index, target_file=target_file,
         target_post_light_frames=int(target_post_light_frames),
