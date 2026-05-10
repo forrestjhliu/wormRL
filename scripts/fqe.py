@@ -6,11 +6,11 @@ of reading the SAC critic, because a training critic is not an independent OPE
 estimate.
 
 Example:
-    python -m sac.offline_fqe --run-dir outputs/runs_discrete_sac
+    python scripts/fqe.py --run-dir outputs/runs_discrete_sac
 
 For runs whose exact training states cannot be reconstructed from config.json,
 export arrays and pass:
-    python -m sac.offline_fqe --run-dir RUN --states-npy states.npy --actions-npy actions.npy
+    python scripts/fqe.py --run-dir RUN --states-npy states.npy --actions-npy actions.npy
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ import argparse
 import copy
 import json
 import math
+import sys
 from dataclasses import asdict, fields
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -28,11 +29,15 @@ import torch
 import torch.nn.functional as F
 from tqdm import trange
 
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
 try:
-    from ..sac.config import TrainConfig
-    from ..sac.data_utils import build_offline_replay, load_h5, project_states_with_pca
-    from ..sac.sac_agent import DiscreteSACAgent, MLP
-    from ..sac.train_sac import resolve_device
+    from sac.config import TrainConfig
+    from sac.data_utils import build_offline_replay, load_h5, project_states_with_pca
+    from sac.sac_agent import DiscreteSACAgent, MLP
+    from sac.train_sac import resolve_device
 except ImportError:
     from config import TrainConfig
     from data_utils import build_offline_replay, load_h5, project_states_with_pca
@@ -48,9 +53,6 @@ except ImportError:
     if _project_root not in _sys.path:
         _sys.path.insert(0, _project_root)
     from utils.filter import batch_denoise_median_sg
-
-
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 class SavedPCA:

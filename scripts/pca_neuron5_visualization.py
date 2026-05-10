@@ -136,7 +136,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--pivot-group",
         type=str,
-        default="data_loader/dataframes/green/pivots/post_processed_signal",
+        default="data_loader/dataframes/green/pivots/all_raw_signals",
         help="HDF5 group containing block0_values and neuron labels",
     )
     parser.add_argument("--neuron-id", type=int, default=5, help="Target neuron id")

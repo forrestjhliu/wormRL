@@ -10,13 +10,13 @@ import numpy as np
 import zmq
 
 try:
-    from .config import SIGNAL_SOURCE_CHOICES, TARGET_MODE_CHOICES, TrainConfig
+    from .config import RAW_SIGNAL_FIELD, SIGNAL_FIELD_CHOICES, SIGNAL_SOURCE_CHOICES, TARGET_MODE_CHOICES, TrainConfig
     from .data_utils import compute_reward_signal
-    from .mainline_replay import generate_messages_from_h5, load_light_labels_for_frame_times, messages_to_feature_matrix
+    from .h5_to_feature import generate_messages_from_h5, load_light_labels_for_frame_times, messages_to_feature_matrix
 except ImportError:
-    from config import SIGNAL_SOURCE_CHOICES, TARGET_MODE_CHOICES, TrainConfig
+    from config import RAW_SIGNAL_FIELD, SIGNAL_FIELD_CHOICES, SIGNAL_SOURCE_CHOICES, TARGET_MODE_CHOICES, TrainConfig
     from data_utils import compute_reward_signal
-    from mainline_replay import generate_messages_from_h5, load_light_labels_for_frame_times, messages_to_feature_matrix
+    from h5_to_feature import generate_messages_from_h5, load_light_labels_for_frame_times, messages_to_feature_matrix
 
 try:
     from utils.filter import batch_denoise_median_sg
@@ -537,11 +537,11 @@ def run_naive_online_inference(
     channel_index: int = 0,
     duration_sec: float = 300.0,
     labjack_enabled: bool = False,
-    signal_field: str = "all_raw_signals",
+    signal_field: str = RAW_SIGNAL_FIELD,
     output_channel_sources: Optional[str] = "red,green,ratio",
     fill_missing: str = "nan",
     limit_frames: int = 0,
-    denoise_enabled: bool = True,
+    denoise_enabled: bool = False,
     denoise_median_kernel: int = 7,
     denoise_savgol_window: int = 11,
     denoise_savgol_polyorder: int = 3,
@@ -732,7 +732,7 @@ def parse_args() -> argparse.Namespace:
         help="Neural signal source in data_loader_saved.h5.",
     )
     ap.add_argument("--out_dir", type=str, default=os.path.join("outputs", "runs_naive_policy"), help="Output directory.")
-    ap.add_argument("--signal_field", "--signal-field", type=str, default="all_raw_signals")
+    ap.add_argument("--signal_field", "--signal-field", type=str, default=RAW_SIGNAL_FIELD, choices=SIGNAL_FIELD_CHOICES)
     ap.add_argument("--output_channel_sources", "--output-channel-sources", type=str, default="red,green,ratio")
     ap.add_argument("--fill_missing", "--fill-missing", type=str, default="nan", choices=("nan", "zero", "ffill"))
     ap.add_argument("--limit_frames", "--limit-frames", type=int, default=0)

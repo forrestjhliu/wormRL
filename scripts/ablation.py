@@ -36,6 +36,8 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from sac.config import (  # noqa: E402
     DEFAULT_TRAIN_CONFIG,
+    RAW_SIGNAL_FIELD,
+    SIGNAL_FIELD_CHOICES,
     SIGNAL_SOURCE_CHOICES,
     TARGET_MODE_CHOICES,
 )
@@ -422,8 +424,7 @@ def build_train_command(job: AblationJob, args: argparse.Namespace) -> List[str]
 def build_fqe_command(job: AblationJob, args: argparse.Namespace) -> List[str]:
     cmd = [
         sys.executable,
-        "-m",
-        "sac.fqe",
+        str(PROJECT_ROOT / "scripts" / "fqe.py"),
         "--run-dir",
         str(job.out_dir),
         "--checkpoint-subdir",
@@ -773,7 +774,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--workflow", default="train_sac", choices=WORKFLOW_CHOICES)
     parser.add_argument("--split-ratio", type=float, default=0.70)
     parser.add_argument("--channel-index", type=int, default=0)
-    parser.add_argument("--signal-field", default="all_raw_signals")
+    parser.add_argument("--signal-field", default=RAW_SIGNAL_FIELD, choices=SIGNAL_FIELD_CHOICES)
     parser.add_argument("--output-channel-sources", default=None)
     parser.add_argument("--fill-missing", default="nan", choices=("nan", "zero", "ffill"))
     parser.add_argument("--limit-frames", type=int, default=0)
@@ -845,7 +846,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--fqe-val-fraction", type=float, default=0.2)
     parser.add_argument("--fqe-seed-offset", type=int, default=123)
     parser.add_argument("--fqe-initial-state-count", type=int, default=128)
-    parser.add_argument("--fqe-extra-args", default="", help="Extra raw args appended to each sac.fqe command.")
+    parser.add_argument("--fqe-extra-args", default="", help="Extra raw args appended to each scripts/fqe.py command.")
     return parser
 
 

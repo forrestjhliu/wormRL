@@ -1,4 +1,4 @@
-"""CLI wrapper for sac.mainline_replay.run_train_zmq_split.
+"""CLI wrapper for sac.mainline_replay.run_mainline_split.
 
 This keeps ablation orchestration in scripts/ without adding an argparse
 surface to the core replay module.
@@ -14,8 +14,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from sac.config import DEFAULT_TRAIN_CONFIG, SIGNAL_SOURCE_CHOICES, TARGET_MODE_CHOICES
-from sac.mainline_replay import run_train_zmq_split
+from sac.config import DEFAULT_TRAIN_CONFIG, RAW_SIGNAL_FIELD, SIGNAL_FIELD_CHOICES, SIGNAL_SOURCE_CHOICES, TARGET_MODE_CHOICES
+from sac.mainline_replay import run_mainline_split
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -24,7 +24,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--h5_path", required=True)
     parser.add_argument("--out_dir", required=True)
     parser.add_argument("--signal_source", default=cfg.signal_source, choices=SIGNAL_SOURCE_CHOICES)
-    parser.add_argument("--signal_field", default="all_raw_signals")
+    parser.add_argument("--signal_field", default=RAW_SIGNAL_FIELD, choices=SIGNAL_FIELD_CHOICES)
     parser.add_argument("--output_channel_sources", default=None)
     parser.add_argument("--fill_missing", default="nan", choices=("nan", "zero", "ffill"))
     parser.add_argument("--limit_frames", type=int, default=0)
@@ -71,7 +71,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     args = build_parser().parse_args()
-    run_train_zmq_split(
+    run_mainline_split(
         h5_path=Path(args.h5_path),
         out_dir=Path(args.out_dir),
         signal_source=args.signal_source,

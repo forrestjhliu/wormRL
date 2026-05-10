@@ -543,7 +543,7 @@ class OnlineFeatureProjector:
         stack_frames: int,
         channel_index: int = 0,
         fill_policy: str = "carry",
-        denoise_enabled: bool = True,
+        denoise_enabled: bool = False,
         denoise_median_kernel: int = 7,
         denoise_savgol_window: int = 11,
         denoise_savgol_polyorder: int = 3,

@@ -12,33 +12,32 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-import h5py
 import numpy as np
 import zmq
 
 # ---- sac-package imports ----
 try:
-    from .config import DEFAULT_TRAIN_CONFIG, TrainConfig
-    from .data_utils import OnlineFeatureProjector, load_offline_neuron_ids
-    from .mainline_replay import (
+    from .config import DEFAULT_TRAIN_CONFIG, RAW_SIGNAL_FIELD
+    from .data_utils import OnlineFeatureProjector
+    from .h5_to_feature import (
         compute_binary_metrics,
         ensemble_action,
         generate_messages_from_h5,
+        load_h5_frame_data,
         load_ensemble_agents,
-        load_light_labels_for_frame_times,
-        messages_to_feature_matrix,
+        make_train_config,
     )
     from .train_sac import resolve_device, train_sac_from_arrays
 except ImportError:
-    from config import DEFAULT_TRAIN_CONFIG, TrainConfig
-    from data_utils import OnlineFeatureProjector, load_offline_neuron_ids
-    from mainline_replay import (
+    from config import DEFAULT_TRAIN_CONFIG, RAW_SIGNAL_FIELD
+    from data_utils import OnlineFeatureProjector
+    from h5_to_feature import (
         compute_binary_metrics,
         ensemble_action,
         generate_messages_from_h5,
+        load_h5_frame_data,
         load_ensemble_agents,
-        load_light_labels_for_frame_times,
-        messages_to_feature_matrix,
+        make_train_config,
     )
     from train_sac import resolve_device, train_sac_from_arrays
 
@@ -139,22 +138,30 @@ def run_online_workflow(
     out_dir = resolve_output_path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # ---- 1. 生成 ZMQ 消息 + 构建特征矩阵 (训练与推理共用同一 channel) ----
-    print(f"[online] Loading H5: {h5_path}")
-    # 与 run_train_zmq_split 完全一致: H5 → ZMQ 消息 → 特征矩阵 → 降噪 → 训练
-    all_messages, _ = generate_messages_from_h5(
-        h5_path=h5_path, signal_source=signal_source,
-        signal_field="all_raw_signals", output_channel_sources="red,green,ratio",
-        fill_missing="nan", limit_frames=limit_frames,
+    # ---- 1. Load direct H5 features for training ----
+    print(f"[online] Loading H5 training features: {h5_path}")
+    # Keep the same H5 channel extraction and missing-value policy as dummy messages.
+    signal_field = RAW_SIGNAL_FIELD
+    output_channel_sources = "red,green,ratio"
+    fill_missing = "nan"
+    frame_data = load_h5_frame_data(
+        h5_path=h5_path,
+        signal_source=signal_source,
+        signal_field=signal_field,
+        output_channel_sources=output_channel_sources,
+        channel_index=int(channel_index),
+        fill_missing=fill_missing,
+        limit_frames=limit_frames,
     )
-    frame_times = np.asarray([float(m.get("frame_time", np.nan)) for m in all_messages], dtype=np.float32)
-    light, _ = load_light_labels_for_frame_times(h5_path, frame_times)
-    if limit_frames > 0:
-        light = light[:limit_frames]
+    features = frame_data.features
+    light = frame_data.light
+    neuron_ids = frame_data.neuron_ids
 
-    # 特征矩阵: channel_index 决定了用 fluorescence 的哪一列
-    features, neuron_ids, _ = messages_to_feature_matrix(all_messages, channel_index=int(channel_index))
-    print(f"[online] feature matrix: {features.shape}, light_on={int(light.sum())}, channel={channel_index}")
+    # channel_index selects the same source that online ZMQ fluorescence will use.
+    print(
+        f"[online] feature matrix: {features.shape}, light_on={int(light.sum())}, "
+        f"selected_source={frame_data.meta['selected_output_source']}, channel={channel_index}"
+    )
     np.save(out_dir / "neuron_ids.npy", neuron_ids.astype(np.int64))
 
     # ---- 2. 训练准备 ----
@@ -164,6 +171,14 @@ def run_online_workflow(
         train_features = features[:split_idx]
         train_light = light[:split_idx]
         test_light = light[split_idx:]
+        all_messages, _ = generate_messages_from_h5(
+            h5_path=h5_path,
+            signal_source=signal_source,
+            signal_field=signal_field,
+            output_channel_sources=output_channel_sources,
+            fill_missing=fill_missing,
+            limit_frames=limit_frames,
+        )
         test_messages = all_messages[split_idx:]
         print(f"[online] dummy split: train={len(train_features)}, test={len(test_light)}")
     else:
@@ -174,7 +189,7 @@ def run_online_workflow(
         test_messages = None
         print(f"[online] real mode: train on all {len(train_features)} frames")
 
-    # 训练前全量降噪 (与 run_train_zmq_split 一致)
+    # Optional denoising is applied after H5 loading and before SAC training.
     if denoise_enabled:
         print(f"[online] denoising train features …")
         train_features = batch_denoise_median_sg(
@@ -185,20 +200,34 @@ def run_online_workflow(
         )
 
     # ---- 3. 训练 SAC ----
-    cfg = TrainConfig(
-        h5_path=str(h5_path), signal_source=signal_source, out_dir=str(out_dir),
-        device=device, seed=int(seed), pca_dim=int(pca_dim),
-        stack_frames=int(stack_frames), gamma=float(gamma), tau=float(tau),
-        batch_size=int(batch_size), updates=int(updates),
-        warmup_samples=int(warmup_samples), replay_size=int(replay_size),
-        lr_actor=float(lr_actor), lr_critic=float(lr_critic), lr_alpha=float(lr_alpha),
-        hidden=int(hidden), target_entropy=float(target_entropy),
-        reward_on_action_only=bool(reward_on_action_only), reward_clip=float(reward_clip),
-        action_penalty_lambda=float(action_penalty_lambda),
-        ensemble_n=int(ensemble_n), eval_every=int(eval_every),
-        target_mode=str(target_mode), target_index=target_index, target_file=target_file,
-        target_post_light_frames=int(target_post_light_frames),
-        denoise_enabled=False,
+    cfg = make_train_config(
+        h5_path=h5_path,
+        signal_source=signal_source,
+        out_dir=out_dir,
+        device=device,
+        seed=seed,
+        pca_dim=pca_dim,
+        stack_frames=stack_frames,
+        updates=updates,
+        batch_size=batch_size,
+        warmup_samples=warmup_samples,
+        replay_size=replay_size,
+        ensemble_n=ensemble_n,
+        eval_every=eval_every,
+        hidden=hidden,
+        gamma=gamma,
+        tau=tau,
+        lr_actor=lr_actor,
+        lr_critic=lr_critic,
+        lr_alpha=lr_alpha,
+        target_entropy=target_entropy,
+        reward_on_action_only=reward_on_action_only,
+        reward_clip=reward_clip,
+        action_penalty_lambda=action_penalty_lambda,
+        target_mode=target_mode,
+        target_index=target_index,
+        target_file=target_file,
+        target_post_light_frames=target_post_light_frames,
     )
     print(f"[online] Training SAC ensemble ({ensemble_n} agents, {updates} steps, device={device})...")
     train_result = train_sac_from_arrays(train_features, train_light, cfg)
@@ -211,7 +240,7 @@ def run_online_workflow(
         device,
         checkpoint_subdir=checkpoint_subdir,
     )
-    offline_ids = load_offline_neuron_ids(str(h5_path), signal_source=signal_source)
+    offline_ids = neuron_ids
     pca_components = np.load(out_dir / "pca_components.npy").astype(np.float32)
     pca_mean = np.load(out_dir / "pca_mean.npy").astype(np.float32).reshape(-1)
 
@@ -260,6 +289,7 @@ def run_online_workflow(
 
     result["mode"] = mode
     result["out_dir"] = str(out_dir)
+    result["training_data"] = frame_data.meta
 
     # 构建时间线摘要
     timeline = {

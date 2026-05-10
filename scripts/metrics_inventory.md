@@ -148,7 +148,7 @@
 | H9 | 3D Trajectory (PC1-3) | PCA 空间3D轨迹 | 按 phase 颜色编码 | HTML Panel 2 |
 | H10 | RL Light-On 3D Markers | RL 阶段灯亮帧的3D标记 | 黄色钻石标记 | HTML Panel 2 |
 | H11 | Target 3D Marker | 目标状态3D标记 | 绿色钻石+文字 | HTML Panel 2 |
-| H12 | PC Waterfall Source | 瀑布图数据来源 | "closed-loop smoothed signal projected with training PCA" | JSON |
+| H12 | PC Waterfall Source | 瀑布图数据来源 | "closed-loop raw signal projected with training PCA" | JSON |
 | H13 | Phase Labels (train/gap/RL) | 每帧的阶段标签 | 按帧时间分类 | HTML legend |
 
 ---
@@ -158,7 +158,7 @@
 | # | 指标名 | 含义 | 输出位置 |
 |---|--------|------|----------|
 | I1 | signal_source | 信号来源 (green/red/ratio) | JSON |
-| I2 | signal_field | 信号字段名 (smoothed_signals/raw_signals) | JSON |
+| I2 | signal_field | 信号字段名 (all_raw_signals only) | JSON |
 | I3 | pca_dim | PCA 维度 | JSON |
 | I4 | stack_frames | 帧堆叠数 | JSON |
 | I5 | target_mode | 目标选择模式 (mean_last/index/file) | JSON |

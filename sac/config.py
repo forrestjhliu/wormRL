@@ -12,6 +12,8 @@ DEFAULT_TARGET_MODE: str = "post_light_mean"
 TARGET_MODE_CHOICES = (DEFAULT_TARGET_MODE, "mean_last", "from_index", "from_file")
 SIGNAL_SOURCE_CHOICES = ("green", "red", "ratio")
 DEFAULT_SIGNAL_SOURCE = "green"
+RAW_SIGNAL_FIELD = "all_raw_signals"
+SIGNAL_FIELD_CHOICES = (RAW_SIGNAL_FIELD,)
 # post_light_mean averages frames at offsets relative to each light event end.
 # 0 = the final light-on frame; 1 = the first frame after the light turns off.
 DEFAULT_TARGET_POST_LIGHT_FRAME_START: int = 6

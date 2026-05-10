@@ -22,6 +22,11 @@ import numpy as np
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
+try:
+    from .config import RAW_SIGNAL_FIELD, SIGNAL_FIELD_CHOICES
+except ImportError:
+    from config import RAW_SIGNAL_FIELD, SIGNAL_FIELD_CHOICES
+
 # ============================================================
 # Constants
 # ============================================================
@@ -43,7 +48,7 @@ PC_COLORS = ("#2563eb", "#dc2626", "#16a34a", "#7c3aed", "#f59e0b", "#0891b2")
 def load_signal_matrix(
     h5_path: Path,
     source: str = "green",
-    signal_field: str = "all_raw_signals",
+    signal_field: str = RAW_SIGNAL_FIELD,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Load time-major signal matrix from a data_loader_saved-style H5.
 
@@ -56,10 +61,7 @@ def load_signal_matrix(
         table = h5f[table_key]
         if signal_field not in table.dtype.names:
             available = list(table.dtype.names or ())
-            if "smoothed_signals" in available:
-                signal_field = "smoothed_signals"
-            else:
-                signal_field = available[0]
+            raise KeyError(f"Missing raw signal field {signal_field!r} in {table_key}. available={available}")
         times_col = np.asarray(table["time"][:], dtype=np.float64)
         ids_col = np.asarray(table["id"][:], dtype=np.float64)
         signal_col = np.asarray(table[signal_field][:], dtype=np.float32)
@@ -385,7 +387,7 @@ def build_html(
         specs=[[{"type": "xy"}], [{"type": "xy"}], [{"type": "xy"}],
                [{"type": "xy"}], [{"type": "xy"}], [{"type": "xy"}]],
         subplot_titles=[
-            "PC Waterfall (smoothed closed-loop activity projected via training PCA)",
+            "PC Waterfall (raw closed-loop activity projected via training PCA)",
             "L2 Distance to Target State",
             "Lag Sweep: Distance & Improvement after Light Onset",
             "Per-Event Improvement (before - after distance)",
@@ -657,7 +659,7 @@ def analyze_closed_loop(
     output_dir: Optional[Path] = None,
     rl_start_frame: Optional[float] = None,
     signal_source: str = "green",
-    signal_field: str = "smoothed_signals",
+    signal_field: str = RAW_SIGNAL_FIELD,
 ) -> Path:
     """Run post-analysis and generate HTML report + JSON summary.
 
@@ -668,7 +670,7 @@ def analyze_closed_loop(
         rl_start_frame: Frame index where RL-driven stimulation begins.
                         Auto-detected if None.
         signal_source: H5 signal channel (green/red/ratio).
-        signal_field: H5 signal field (default 'smoothed_signals', same as policy_html.py).
+        signal_field: H5 signal field. Only all_raw_signals is supported.
 
     Returns:
         Path to the generated HTML report.
@@ -843,8 +845,8 @@ if __name__ == "__main__":
                         help="Frame index where RL-driven stimulation begins (auto-detect if omitted)")
     parser.add_argument("--signal-source", default="green",
                         help="H5 signal channel (default: green)")
-    parser.add_argument("--signal-field", default="smoothed_signals",
-                        help="H5 signal field (default: smoothed_signals)")
+    parser.add_argument("--signal-field", default=RAW_SIGNAL_FIELD, choices=SIGNAL_FIELD_CHOICES,
+                        help="H5 signal field (only all_raw_signals is supported)")
     args = parser.parse_args()
 
     analyze_closed_loop(
