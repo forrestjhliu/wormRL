@@ -8,6 +8,7 @@
 import json
 import time
 import multiprocessing as mp
+from collections import deque
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -103,6 +104,9 @@ def run_online_workflow(
     denoise_median_kernel: int = DEFAULT_TRAIN_CONFIG.denoise_median_kernel,
     denoise_savgol_window: int = DEFAULT_TRAIN_CONFIG.denoise_savgol_window,
     denoise_savgol_polyorder: int = DEFAULT_TRAIN_CONFIG.denoise_savgol_polyorder,
+    inference_guard_enabled: bool = DEFAULT_TRAIN_CONFIG.inference_guard_enabled,
+    inference_duty_window_frames: int = DEFAULT_TRAIN_CONFIG.inference_duty_window_frames,
+    inference_max_duty_cycle: float = DEFAULT_TRAIN_CONFIG.inference_max_duty_cycle,
     # real mode
     max_frames: int = 0,
     labjack_enabled: bool = False,
@@ -236,6 +240,9 @@ def run_online_workflow(
             zmq_host=zmq_host,
             zmq_port=zmq_port,
             labjack_enabled=labjack_enabled,
+            inference_guard_enabled=inference_guard_enabled,
+            inference_duty_window_frames=inference_duty_window_frames,
+            inference_max_duty_cycle=inference_max_duty_cycle,
         )
     else:
         result = _run_real_inference(
@@ -246,6 +253,9 @@ def run_online_workflow(
             zmq_port=zmq_port,
             max_frames=max_frames,
             labjack_enabled=labjack_enabled,
+            inference_guard_enabled=inference_guard_enabled,
+            inference_duty_window_frames=inference_duty_window_frames,
+            inference_max_duty_cycle=inference_max_duty_cycle,
         )
 
     result["mode"] = mode
@@ -287,6 +297,63 @@ def run_online_workflow(
 # Dummy mode: 自发布 + 订阅 + 评估
 # ============================================================
 
+class InferenceActionGuard:
+    """Hard inference-time light safety limits applied after policy voting."""
+
+    def __init__(
+        self,
+        *,
+        enabled: bool,
+        duty_window_frames: int,
+        max_duty_cycle: float,
+    ) -> None:
+        self.enabled = bool(enabled)
+        self.duty_window_frames = max(int(duty_window_frames), 0)
+        self.max_duty_cycle = float(max_duty_cycle)
+        self.history = deque(maxlen=self.duty_window_frames or None)
+        self.blocked_by_reason: Dict[str, int] = {
+            "duty_cap": 0,
+        }
+
+    def filter(self, raw_action: int, frame_index: int) -> Tuple[int, Optional[str]]:
+        final_action = int(raw_action)
+        reason: Optional[str] = None
+
+        if self.enabled and raw_action == 1:
+            if self._would_exceed_duty_cap():
+                final_action = 0
+                reason = "duty_cap"
+
+        if reason is not None:
+            self.blocked_by_reason[reason] += 1
+
+        self._record(final_action, frame_index)
+        return final_action, reason
+
+    def _would_exceed_duty_cap(self) -> bool:
+        if self.duty_window_frames <= 0 or self.max_duty_cycle < 0:
+            return False
+        existing_on = int(sum(self.history))
+        if len(self.history) == self.duty_window_frames and self.history:
+            existing_on -= int(self.history[0])
+        projected_on = existing_on + 1
+        return (projected_on / float(self.duty_window_frames)) > self.max_duty_cycle
+
+    def _record(self, final_action: int, frame_index: int) -> None:
+        is_on = int(final_action == 1)
+        if self.duty_window_frames > 0:
+            self.history.append(is_on)
+
+    def summary(self) -> Dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "duty_window_frames": self.duty_window_frames,
+            "max_duty_cycle": self.max_duty_cycle,
+            "blocked_by_reason": dict(self.blocked_by_reason),
+            "blocked_total": int(sum(self.blocked_by_reason.values())),
+        }
+
+
 def _run_dummy_inference(
     out_dir: Path,
     test_messages: List[dict],
@@ -297,6 +364,9 @@ def _run_dummy_inference(
     zmq_host: str,
     zmq_port: int,
     labjack_enabled: bool = False,
+    inference_guard_enabled: bool = DEFAULT_TRAIN_CONFIG.inference_guard_enabled,
+    inference_duty_window_frames: int = DEFAULT_TRAIN_CONFIG.inference_duty_window_frames,
+    inference_max_duty_cycle: float = DEFAULT_TRAIN_CONFIG.inference_max_duty_cycle,
 ) -> Dict[str, Any]:
     """Dummy 模式: 将测试集发布到 ZMQ, 同时订阅推理, 对比 ground truth。
 
@@ -319,7 +389,7 @@ def _run_dummy_inference(
     print(f"[dummy] Starting ZMQ subscriber...")
     t_start_utc = time.time()
     t_start_mono = time.monotonic()
-    predictions = _subscribe_and_infer(
+    predictions, guard_stats = _subscribe_and_infer(
         agents=agents, projector=projector,
         action_threshold=action_threshold,
         zmq_host=zmq_host, zmq_port=zmq_port,
@@ -327,6 +397,9 @@ def _run_dummy_inference(
         timeout_extra_sec=10,
         verbose=True,
         labjack_enabled=labjack_enabled,
+        inference_guard_enabled=inference_guard_enabled,
+        inference_duty_window_frames=inference_duty_window_frames,
+        inference_max_duty_cycle=inference_max_duty_cycle,
     )
     t_end_utc = time.time()
 
@@ -364,6 +437,7 @@ def _run_dummy_inference(
         "elapsed_sec": float(time.monotonic() - t_start_mono),
         "predictions": [int(p) for p in predictions],
         "evaluation": metrics,
+        "inference_guard": guard_stats,
     }
     result_path = out_dir / "online_dummy_result.json"
     ensure_parent(result_path)
@@ -385,6 +459,9 @@ def _run_real_inference(
     zmq_port: int,
     max_frames: int,
     labjack_enabled: bool = False,
+    inference_guard_enabled: bool = DEFAULT_TRAIN_CONFIG.inference_guard_enabled,
+    inference_duty_window_frames: int = DEFAULT_TRAIN_CONFIG.inference_duty_window_frames,
+    inference_max_duty_cycle: float = DEFAULT_TRAIN_CONFIG.inference_max_duty_cycle,
 ) -> Dict[str, Any]:
     """Real 模式: 订阅外部 ZMQ, 无限循环推理直到 max_frames。"""
     print(f"[real] Connecting to ZMQ PUB at tcp://{zmq_host}:{zmq_port} ...")
@@ -392,7 +469,7 @@ def _run_real_inference(
 
     t_start_utc = time.time()
     t_start_mono = time.monotonic()
-    actions = _subscribe_and_infer(
+    actions, guard_stats = _subscribe_and_infer(
         agents=agents, projector=projector,
         action_threshold=action_threshold,
         zmq_host=zmq_host, zmq_port=zmq_port,
@@ -400,6 +477,9 @@ def _run_real_inference(
         timeout_extra_sec=None if max_frames <= 0 else 10,
         verbose=True,
         labjack_enabled=labjack_enabled,
+        inference_guard_enabled=inference_guard_enabled,
+        inference_duty_window_frames=inference_duty_window_frames,
+        inference_max_duty_cycle=inference_max_duty_cycle,
     )
     t_end_utc = time.time()
 
@@ -410,6 +490,7 @@ def _run_real_inference(
         "num_actions": len(actions),
         "action1_count": int(sum(1 for a in actions if a == 1)),
         "actions": actions,
+        "inference_guard": guard_stats,
     }
 
 
@@ -451,7 +532,10 @@ def _subscribe_and_infer(
     timeout_extra_sec: float = 10,
     verbose: bool = False,
     labjack_enabled: bool = False,
-) -> List[int]:
+    inference_guard_enabled: bool = DEFAULT_TRAIN_CONFIG.inference_guard_enabled,
+    inference_duty_window_frames: int = DEFAULT_TRAIN_CONFIG.inference_duty_window_frames,
+    inference_max_duty_cycle: float = DEFAULT_TRAIN_CONFIG.inference_max_duty_cycle,
+) -> Tuple[List[int], Dict[str, Any]]:
     """ZMQ SUB 循环: 逐帧接收 → OnlineFeatureProjector → ensemble 投票。
 
     Args:
@@ -484,11 +568,18 @@ def _subscribe_and_infer(
     else:
         sock.setsockopt(zmq.RCVTIMEO, -1)
 
+    action_guard = InferenceActionGuard(
+        enabled=inference_guard_enabled,
+        duty_window_frames=inference_duty_window_frames,
+        max_duty_cycle=inference_max_duty_cycle,
+    )
     actions: List[int] = []
+    raw_actions: List[int] = []
     frame_count = 0
     state_ready_count = 0
 
     print(f"[subscriber] Listening on tcp://{zmq_host}:{zmq_port} ...")
+    print(f"[subscriber] inference guard: {json.dumps(action_guard.summary(), ensure_ascii=False)}")
     try:
         while True:
             if expected_frames and frame_count >= expected_frames:
@@ -511,12 +602,15 @@ def _subscribe_and_infer(
             state, stats = projector.frame_to_state(msg)
 
             if state is None:
-                action = -1
+                raw_action = -1
                 p_action1 = 0.0
             else:
                 state_ready_count += 1
-                action, p_action1 = ensemble_action(agents, state, threshold=float(action_threshold))
+                raw_action, p_action1 = ensemble_action(agents, state, threshold=float(action_threshold))
 
+            action, block_reason = action_guard.filter(raw_action, frame_count)
+
+            raw_actions.append(raw_action)
             actions.append(action)
 
             # LabJack 输出: 每个 action=1 独立发送指令
@@ -528,13 +622,15 @@ def _subscribe_and_infer(
                 print(f"[subscriber] frame={frame_count:5d}  >>> LIGHT ON (channel 7, 1000ms) <<<")
 
             if verbose and state is not None:
+                guard_suffix = f"  blocked={block_reason}" if block_reason else ""
                 print(f"[subscriber] frame={frame_count:5d}  "
-                    f"p(light)={p_action1:.4f}  action={action}  "
-                    f"coverage={stats['coverage_ratio']:.2f}")
+                    f"p(light)={p_action1:.4f}  raw_action={raw_action}  "
+                    f"action={action}{guard_suffix}  coverage={stats['coverage_ratio']:.2f}")
 
             if frame_count % 100 == 0 and not verbose:
                 print(f"[subscriber] {frame_count} frames received, "
                     f"{state_ready_count} state-ready, "
+                    f"raw_action1_ratio={sum(1 for a in raw_actions if a == 1) / max(1, len(raw_actions)):.3f}, "
                     f"action1_ratio={sum(1 for a in actions if a == 1) / max(1, len(actions)):.3f}")
 
     except KeyboardInterrupt:
@@ -546,9 +642,20 @@ def _subscribe_and_infer(
                 labjack_sender.make_operation(0, [0, 0, 0, 0, 0, 0, 0, 0]),
             ])
             labjack_sender.close()
+    guard_stats = action_guard.summary()
+    guard_stats.update(
+        {
+            "raw_action1_count": int(sum(1 for a in raw_actions if a == 1)),
+            "final_action1_count": int(sum(1 for a in actions if a == 1)),
+            "raw_action1_ratio": float(sum(1 for a in raw_actions if a == 1) / max(1, len(raw_actions))),
+            "final_action1_ratio": float(sum(1 for a in actions if a == 1) / max(1, len(actions))),
+        }
+    )
     print(f"[subscriber] Done. {frame_count} frames, {state_ready_count} state-ready, "
-          f"action1_count={sum(1 for a in actions if a == 1)}")
-    return actions
+          f"raw_action1_count={guard_stats['raw_action1_count']}, "
+          f"action1_count={guard_stats['final_action1_count']}, "
+          f"blocked={guard_stats['blocked_total']}")
+    return actions, guard_stats
 
 
 # ============================================================
@@ -595,8 +702,8 @@ def _run_post_analysis(
 if __name__ == "__main__":
     summary = run_online_workflow(
         h5_path=Path(DEFAULT_TRAIN_CONFIG.h5_path),
-        out_dir=Path("outputs/closed_loop_real"),
-        mode="real",
+        out_dir=Path("outputs/dummy_test"),
+        mode="dummy",
         zmq_host="127.0.0.1",
         zmq_port=33091,
         signal_source=DEFAULT_TRAIN_CONFIG.signal_source,

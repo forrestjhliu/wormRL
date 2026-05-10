@@ -86,10 +86,8 @@ class TrainConfig:
     denoise_savgol_polyorder: int = 3
 
     inference_guard_enabled: bool = True
-    inference_min_off_gap_frames: int = 10
-    inference_max_continuous_on_frames: int = 1
-    inference_duty_window_frames: int = 100
-    inference_max_duty_cycle: float = 0.05
+    inference_duty_window_frames: int = 10
+    inference_max_duty_cycle: float = 0.5
 
 
 DEFAULT_TRAIN_CONFIG = TrainConfig()
