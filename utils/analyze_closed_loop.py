@@ -538,9 +538,18 @@ def build_light_end_pc_windows(
     times: np.ndarray,
     pc_shifted: np.ndarray,
     intervals: np.ndarray,
+    pc_offsets: np.ndarray | None = None,
     window: int = _LIGHT_END_PC_WINDOW,
 ) -> dict[str, Any]:
     rel = np.arange(-int(window), int(window) + 1, dtype=np.int64)
+    zero_rel_idx = int(np.flatnonzero(rel == 0)[0])
+    if pc_offsets is None:
+        baseline_offsets = np.zeros(pc_shifted.shape[1], dtype=np.float32)
+    else:
+        baseline_offsets = np.asarray(pc_offsets, dtype=np.float32).reshape(-1)
+        if baseline_offsets.shape[0] != pc_shifted.shape[1]:
+            raise ValueError("pc_offsets must have one value per PC dimension")
+
     event_end_indices: list[int] = []
     event_end_times: list[float] = []
     traces: list[np.ndarray] = []
@@ -551,7 +560,9 @@ def build_light_end_pc_windows(
             continue
         event_end_indices.append(end_idx)
         event_end_times.append(float(times[end_idx]))
-        traces.append(pc_shifted[idx])
+        trace = pc_shifted[idx].astype(np.float32, copy=True)
+        trace = trace - trace[zero_rel_idx].reshape(1, -1) + baseline_offsets.reshape(1, -1)
+        traces.append(trace)
 
     if traces:
         trace_arr = np.stack(traces, axis=0).astype(np.float32)
@@ -570,6 +581,7 @@ def build_light_end_pc_windows(
         "mean": mean,
         "std": std,
         "event_count": int(trace_arr.shape[0]),
+        "zero_aligned_relative_frame": int(rel[zero_rel_idx]),
     }
 
 
@@ -937,7 +949,7 @@ def build_html(
             "Per-event improvement for data collection and RL inference",
             "Before vs after event distance",
             "Population activity and light intervals",
-            "Light-end aligned PC score trajectories",
+            "Light-end aligned delta PC score trajectories",
         ],
         vertical_spacing=0.032,
         row_heights=row_heights,
@@ -1246,9 +1258,11 @@ def build_html(
                         opacity=0.16,
                         name=f"{pc_name} individual",
                         showlegend=False,
+                        customdata=aligned_traces[event_idx, :, pc_idx] - pc_offsets[pc_idx],
                         hovertemplate=(
                             f"{pc_name} event {event_idx}<br>"
-                            "relative frame=%{x:.0f}<br>PC score=%{y:.4f}<extra></extra>"
+                            "relative frame=%{x:.0f}<br>"
+                            "delta from frame 0=%{customdata:.4f}<extra></extra>"
                         ),
                     ),
                     row=9,
@@ -1290,9 +1304,10 @@ def build_html(
                     mode="lines",
                     line={"color": color, "width": 2.2},
                     name=f"{pc_name} mean +/- std (n={event_count})",
+                    customdata=aligned_mean[:, pc_idx] - pc_offsets[pc_idx],
                     hovertemplate=(
                         f"{pc_name}<br>relative frame=%{{x:.0f}}"
-                        "<br>mean=%{y:.4f}<extra></extra>"
+                        "<br>mean delta from frame 0=%{customdata:.4f}<extra></extra>"
                     ),
                 ),
                 row=9,
@@ -1397,7 +1412,7 @@ def build_html(
     fig.update_xaxes(title_text="Frame", row=8, col=1)
     fig.update_yaxes(title_text="Activity / light", row=8, col=1)
     fig.update_xaxes(title_text="Frame relative to light end", row=9, col=1)
-    fig.update_yaxes(title_text="PC score (offset)", row=9, col=1)
+    fig.update_yaxes(title_text="Delta PC score from frame 0 (offset)", row=9, col=1)
     fig.update_annotations(font_size=16)
     for annotation in fig.layout.annotations:
         text = str(annotation.text)
@@ -1499,6 +1514,7 @@ def build_report() -> dict[str, Any]:
         times=times,
         pc_shifted=pc_shifted,
         intervals=intervals,
+        pc_offsets=pc_offsets,
     )
 
     build_html(
