@@ -14,6 +14,12 @@ from typing import Any
 import h5py
 
 import numpy as np
+
+try:
+    import cupy as cp
+except Exception:
+    cp = None  # type: ignore[assignment]
+
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 from sklearn.decomposition import PCA
@@ -43,6 +49,7 @@ _DIST_ROLLING_WINDOW = 25
 _EVENT_BEFORE_FRAMES = 3
 _EVENT_AFTER_FRAMES = 5
 _LAG_SWEEP_MAX_FRAMES = 60
+_LIGHT_END_PC_WINDOW = 30
 
 PC_COLORS = ("#2563eb", "#dc2626", "#16a34a", "#7c3aed", "#f59e0b", "#0891b2")
 PHASE_LABELS = {
@@ -60,6 +67,18 @@ PHASE_LINE_COLORS = {
     "gap": "#1e293b",
     "RL test": "#7f1d1d",
 }
+
+
+def gpu_available() -> bool:
+    if cp is None:
+        return False
+    try:
+        return int(cp.cuda.runtime.getDeviceCount()) > 0
+    except Exception:
+        return False
+
+
+_GPU_AVAILABLE = gpu_available()
 
 
 def json_safe(value: Any) -> Any:
@@ -250,16 +269,21 @@ def choose_post_light_mean_target(
     train_states: np.ndarray,
     train_light: np.ndarray,
 ) -> tuple[np.ndarray, dict[str, Any]]:
+    target_post_light_frames = 3  # Current analysis version uses legacy 1..3; comment out when using data_utils target mode.
     limit = min(train_states.shape[0], train_light.shape[0], train_times.shape[0])
     states = train_states[:limit]
     light = train_light[:limit]
     valid_mask = np.isfinite(states).all(axis=1)
 
+    # Keep the legacy analysis target behavior for this version.
+    # This ignores config.py target_post_light_* and uses local offsets 1..3.
+    # TODO: replace this local target selection with sac.data_utils.select_target()
+    # so training and analysis share the same target_mode implementation.
     light_idx = np.flatnonzero(light > 0.5)
     if light_idx.size == 0:
         raise ValueError("target_mode=post_light_mean found no light-on frames in training data.")
 
-    offsets = np.arange(1, _train_cfg.target_post_light_frames + 1, dtype=np.int64)
+    offsets = np.arange(1, target_post_light_frames + 1, dtype=np.int64)
     target_indices = (light_idx[:, None] + offsets[None, :]).reshape(-1)
     target_indices = np.unique(target_indices[(target_indices >= 0) & (target_indices < limit)])
     target_indices = target_indices[valid_mask[target_indices]]
@@ -269,9 +293,10 @@ def choose_post_light_mean_target(
     metadata = {
         "target_mode": _train_cfg.target_mode,
         "target_description": (
-            "Mean of valid stacked training states 1..3 frames after light-on frames."
+            "Mean of valid stacked training states "
+            f"1..{target_post_light_frames} frames after light-on frames."
         ),
-        "target_post_light_frames": _train_cfg.target_post_light_frames,
+        "target_post_light_frames": target_post_light_frames,
         "target_indices": target_indices.astype(int).tolist(),
         "target_frame_times": train_times[target_indices].astype(float).tolist(),
         "target_sample_count": int(target_indices.shape[0]),
@@ -288,12 +313,41 @@ def distance_to_target(states: np.ndarray, target: np.ndarray) -> np.ndarray:
     target = np.asarray(target, dtype=np.float32).reshape(1, -1)
     finite = np.isfinite(states).all(axis=1)
     dist = np.full(states.shape[0], np.nan, dtype=np.float32)
+    if _GPU_AVAILABLE and finite.any():
+        try:
+            states_gpu = cp.asarray(states[finite], dtype=cp.float32)
+            target_gpu = cp.asarray(target, dtype=cp.float32)
+            dist[finite] = cp.asnumpy(cp.linalg.norm(states_gpu - target_gpu, axis=1)).astype(np.float32)
+            return dist
+        except Exception:
+            pass
     dist[finite] = np.linalg.norm(states[finite] - target, axis=1)
     return dist
 
 
 def rolling_mean(values: np.ndarray, window: int) -> np.ndarray:
     x = np.asarray(values, dtype=np.float32).reshape(-1)
+    if _GPU_AVAILABLE:
+        try:
+            x_gpu = cp.asarray(x, dtype=cp.float32)
+            finite_gpu = cp.isfinite(x_gpu)
+            filled_gpu = cp.where(finite_gpu, x_gpu, 0.0).astype(cp.float64)
+            counts_gpu = finite_gpu.astype(cp.int64)
+            csum_gpu = cp.concatenate([cp.asarray([0.0], dtype=cp.float64), cp.cumsum(filled_gpu)])
+            ccount_gpu = cp.concatenate([cp.asarray([0], dtype=cp.int64), cp.cumsum(counts_gpu)])
+            idx_gpu = cp.arange(x_gpu.shape[0], dtype=cp.int64)
+            lo_gpu = cp.maximum(0, idx_gpu - int(window) + 1)
+            hi_gpu = idx_gpu + 1
+            sums_gpu = csum_gpu[hi_gpu] - csum_gpu[lo_gpu]
+            nums_gpu = ccount_gpu[hi_gpu] - ccount_gpu[lo_gpu]
+
+            out_gpu = cp.full(x_gpu.shape[0], cp.nan, dtype=cp.float32)
+            valid_gpu = nums_gpu > 0
+            out_gpu[valid_gpu] = (sums_gpu[valid_gpu] / nums_gpu[valid_gpu]).astype(cp.float32)
+            return cp.asnumpy(out_gpu)
+        except Exception:
+            pass
+
     finite = np.isfinite(x)
     filled = np.where(finite, x, 0.0).astype(np.float64)
     counts = finite.astype(np.int64)
@@ -480,6 +534,53 @@ def build_pc_waterfall(
     return shifted.astype(np.float32), target_shifted.astype(np.float32), centers, offsets, offset
 
 
+def build_light_end_pc_windows(
+    times: np.ndarray,
+    pc_shifted: np.ndarray,
+    intervals: np.ndarray,
+    window: int = _LIGHT_END_PC_WINDOW,
+) -> dict[str, Any]:
+    rel = np.arange(-int(window), int(window) + 1, dtype=np.int64)
+    event_end_indices: list[int] = []
+    event_end_times: list[float] = []
+    traces: list[np.ndarray] = []
+    for _start, end in np.asarray(intervals, dtype=np.float32):
+        end_idx = int(np.searchsorted(times, float(end), side="right") - 1)
+        idx = end_idx + rel
+        if end_idx < 0 or idx[0] < 0 or idx[-1] >= pc_shifted.shape[0]:
+            continue
+        event_end_indices.append(end_idx)
+        event_end_times.append(float(times[end_idx]))
+        traces.append(pc_shifted[idx])
+
+    if traces:
+        trace_arr = np.stack(traces, axis=0).astype(np.float32)
+        mean = np.nanmean(trace_arr, axis=0).astype(np.float32)
+        std = np.nanstd(trace_arr, axis=0).astype(np.float32)
+    else:
+        trace_arr = np.empty((0, rel.shape[0], pc_shifted.shape[1]), dtype=np.float32)
+        mean = np.full((rel.shape[0], pc_shifted.shape[1]), np.nan, dtype=np.float32)
+        std = np.full((rel.shape[0], pc_shifted.shape[1]), np.nan, dtype=np.float32)
+
+    return {
+        "relative_frames": rel.astype(int),
+        "event_end_indices": event_end_indices,
+        "event_end_times": event_end_times,
+        "traces": trace_arr,
+        "mean": mean,
+        "std": std,
+        "event_count": int(trace_arr.shape[0]),
+    }
+
+
+def hex_to_rgba(hex_color: str, alpha: float) -> str:
+    value = hex_color.lstrip("#")
+    r = int(value[0:2], 16)
+    g = int(value[2:4], 16)
+    b = int(value[4:6], 16)
+    return f"rgba({r},{g},{b},{alpha})"
+
+
 def axis_ref(axis_name: str) -> str:
     return axis_name.replace("axis", "")
 
@@ -509,12 +610,16 @@ def add_phase_vline(
     )
     fig.add_annotation(
         x=x,
-        y=1.0,
+        y=0.96,
         xref=xref,
         yref=f"{yref} domain",
         text=label,
         showarrow=False,
-        yanchor="bottom",
+        yanchor="top",
+        xshift=8,
+        bgcolor="rgba(255,255,255,0.82)",
+        bordercolor=color,
+        borderwidth=1,
         font={"size": 12, "color": color},
     )
 
@@ -579,7 +684,7 @@ def subplot_y_center(fig: go.Figure, row: int) -> float:
 
 def configure_per_subplot_legends(fig: go.Figure) -> dict[str, Any]:
     axis_to_row = {}
-    for row in (1, 3, 4, 5, 6, 7, 8):
+    for row in (1, 3, 4, 5, 6, 7, 8, 9):
         xref, _yref = subplot_axis_refs(fig, row)
         axis_to_row[xref] = row
 
@@ -607,7 +712,7 @@ def configure_per_subplot_legends(fig: go.Figure) -> dict[str, Any]:
     }
     return {
         legend_name_for_row(row): {**base_layout, "y": subplot_y_center(fig, row)}
-        for row in range(1, 9)
+        for row in range(1, 10)
     }
 
 
@@ -780,7 +885,8 @@ def build_summary(
             "RL mean improvement is the average Delta_i over RL test events.",
             "RL positive improvement ratio is the fraction of RL test events with Delta_i > 0.",
             "Training data is the first training_frames frames of the same full-flow H5 file.",
-            "Target mode post_light_mean uses valid stacked states 1..3 frames after training light-on frames.",
+            "Target mode post_light_mean uses valid stacked states "
+            "1..3 frames after training light-on frames.",
         ],
     }
 
@@ -805,14 +911,16 @@ def build_html(
     event_rows: list[dict[str, Any]],
     lag_data: dict[str, Any],
     metrics: dict[str, Any],
+    light_end_pc: dict[str, Any],
 ) -> None:
-    row_heights = [0.18, 0.15, 0.11, 0.11, 0.14, 0.11, 0.10, 0.10]
+    row_heights = [0.16, 0.13, 0.095, 0.095, 0.12, 0.10, 0.09, 0.09, 0.12]
     fig = make_subplots(
-        rows=8,
+        rows=9,
         cols=1,
         specs=[
             [{"type": "xy"}],
             [{"type": "scene"}],
+            [{"type": "xy"}],
             [{"type": "xy"}],
             [{"type": "xy"}],
             [{"type": "xy"}],
@@ -829,8 +937,9 @@ def build_html(
             "Per-event improvement for data collection and RL inference",
             "Before vs after event distance",
             "Population activity and light intervals",
+            "Light-end aligned PC score trajectories",
         ],
-        vertical_spacing=0.035,
+        vertical_spacing=0.032,
         row_heights=row_heights,
     )
 
@@ -1118,6 +1227,113 @@ def build_html(
         col=1,
     )
 
+    rel_frames = np.asarray(light_end_pc["relative_frames"], dtype=np.int64)
+    aligned_traces = np.asarray(light_end_pc["traces"], dtype=np.float32)
+    aligned_mean = np.asarray(light_end_pc["mean"], dtype=np.float32)
+    aligned_std = np.asarray(light_end_pc["std"], dtype=np.float32)
+    event_count = int(light_end_pc["event_count"])
+    for pc_idx in range(_train_cfg.pca_dim):
+        color = PC_COLORS[pc_idx % len(PC_COLORS)]
+        pc_name = f"PC{pc_idx + 1}"
+        if event_count:
+            for event_idx in range(event_count):
+                fig.add_trace(
+                    go.Scatter(
+                        x=rel_frames,
+                        y=aligned_traces[event_idx, :, pc_idx],
+                        mode="lines",
+                        line={"color": color, "width": 0.8, "dash": "dash"},
+                        opacity=0.16,
+                        name=f"{pc_name} individual",
+                        showlegend=False,
+                        hovertemplate=(
+                            f"{pc_name} event {event_idx}<br>"
+                            "relative frame=%{x:.0f}<br>PC score=%{y:.4f}<extra></extra>"
+                        ),
+                    ),
+                    row=9,
+                    col=1,
+                )
+
+            upper = aligned_mean[:, pc_idx] + aligned_std[:, pc_idx]
+            lower = aligned_mean[:, pc_idx] - aligned_std[:, pc_idx]
+            fig.add_trace(
+                go.Scatter(
+                    x=rel_frames,
+                    y=upper,
+                    mode="lines",
+                    line={"width": 0},
+                    showlegend=False,
+                    hoverinfo="skip",
+                ),
+                row=9,
+                col=1,
+            )
+            fig.add_trace(
+                go.Scatter(
+                    x=rel_frames,
+                    y=lower,
+                    mode="lines",
+                    line={"width": 0},
+                    fill="tonexty",
+                    fillcolor=hex_to_rgba(color, 0.12),
+                    showlegend=False,
+                    hoverinfo="skip",
+                ),
+                row=9,
+                col=1,
+            )
+            fig.add_trace(
+                go.Scatter(
+                    x=rel_frames,
+                    y=aligned_mean[:, pc_idx],
+                    mode="lines",
+                    line={"color": color, "width": 2.2},
+                    name=f"{pc_name} mean +/- std (n={event_count})",
+                    hovertemplate=(
+                        f"{pc_name}<br>relative frame=%{{x:.0f}}"
+                        "<br>mean=%{y:.4f}<extra></extra>"
+                    ),
+                ),
+                row=9,
+                col=1,
+            )
+
+    xref9, yref9 = subplot_axis_refs(fig, 9)
+    fig.add_shape(
+        type="line",
+        x0=0,
+        x1=0,
+        y0=0,
+        y1=1,
+        xref=xref9,
+        yref=f"{yref9} domain",
+        line={"color": "#111827", "width": 1.4, "dash": "dot"},
+    )
+    fig.add_annotation(
+        x=0,
+        y=0.96,
+        xref=xref9,
+        yref=f"{yref9} domain",
+        text="light end",
+        showarrow=False,
+        yanchor="top",
+        xshift=8,
+        bgcolor="rgba(255,255,255,0.82)",
+        bordercolor="#111827",
+        borderwidth=1,
+        font={"size": 12, "color": "#111827"},
+    )
+    if rel_frames.size:
+        fig.update_xaxes(range=[float(rel_frames[0]), float(rel_frames[-1])], row=9, col=1)
+    fig.update_yaxes(
+        tickmode="array",
+        tickvals=pc_offsets.astype(float).tolist(),
+        ticktext=[f"PC{i + 1}" for i in range(_train_cfg.pca_dim)],
+        row=9,
+        col=1,
+    )
+
     variance_line = "Explained variance: " + " | ".join(
         f"PC{i + 1}={float(v):.1f}%" for i, v in enumerate(pca_variance_percent)
     )
@@ -1147,14 +1363,16 @@ def build_html(
             ),
             "x": 0.02,
             "xanchor": "left",
+            "y": 0.99,
+            "yanchor": "top",
             "font": {"size": 22},
         },
         template="plotly_white",
         font={"size": 14},
         hoverlabel={"font_size": 13},
-        height=3600,
+        height=4300,
         width=1720,
-        margin={"l": 82, "r": 360, "t": 200, "b": 70},
+        margin={"l": 88, "r": 390, "t": 310, "b": 90},
         **legend_layout,
         scene={
             "xaxis_title": "PC1",
@@ -1178,7 +1396,15 @@ def build_html(
     fig.update_yaxes(title_text="Distance after", row=7, col=1)
     fig.update_xaxes(title_text="Frame", row=8, col=1)
     fig.update_yaxes(title_text="Activity / light", row=8, col=1)
+    fig.update_xaxes(title_text="Frame relative to light end", row=9, col=1)
+    fig.update_yaxes(title_text="PC score (offset)", row=9, col=1)
     fig.update_annotations(font_size=16)
+    for annotation in fig.layout.annotations:
+        text = str(annotation.text)
+        if text in {"training", "inference", "light end"}:
+            annotation.font.size = 12
+        elif text.startswith("Explained variance:"):
+            annotation.font.size = 13
 
     html_out.parent.mkdir(parents=True, exist_ok=True)
     fig.write_html(str(html_out), include_plotlyjs="cdn")
@@ -1206,6 +1432,7 @@ def build_report() -> dict[str, Any]:
     print(f"[analyze] experiment folder: {out_dir}")
     print(f"[analyze] input HTML: {input_html}")
     print(f"[analyze] source H5: {h5_path}")
+    print(f"[analyze] GPU acceleration: {'cupy' if _GPU_AVAILABLE else 'disabled'}")
 
     times, ids, signal, intervals = load_signal_matrix(h5_path)
     training_frames, train_cutoff_frame, rl_start_frame, boundary_metadata = manual_boundaries(
@@ -1268,6 +1495,11 @@ def build_report() -> dict[str, Any]:
         pc_scores, target_current
     )
     pca_variance_percent = pca.explained_variance_ratio_[:_train_cfg.pca_dim].astype(np.float32) * 100.0
+    light_end_pc = build_light_end_pc_windows(
+        times=times,
+        pc_shifted=pc_shifted,
+        intervals=intervals,
+    )
 
     build_html(
         html_out=html_out,
@@ -1289,6 +1521,7 @@ def build_report() -> dict[str, Any]:
         event_rows=event_rows,
         lag_data=lag_data,
         metrics=metrics,
+        light_end_pc=light_end_pc,
     )
 
     payload = build_summary(
