@@ -12,10 +12,15 @@ DEFAULT_TARGET_MODE: str = "post_light_mean"
 TARGET_MODE_CHOICES = (DEFAULT_TARGET_MODE, "mean_last", "from_index", "from_file")
 SIGNAL_SOURCE_CHOICES = ("green", "red", "ratio")
 DEFAULT_SIGNAL_SOURCE = "green"
-DEFAULT_TARGET_POST_LIGHT_FRAMES: int = 3
+RAW_SIGNAL_FIELD = "all_raw_signals"
+SIGNAL_FIELD_CHOICES = (RAW_SIGNAL_FIELD,)
+# post_light_mean averages frames at offsets relative to each light event end.
+# 0 = the final light-on frame; 1 = the first frame after the light turns off.
+DEFAULT_TARGET_POST_LIGHT_FRAME_START: int = 6
+DEFAULT_TARGET_POST_LIGHT_FRAME_END: int = 12
+# Legacy alias: old code used 1..DEFAULT_TARGET_POST_LIGHT_FRAMES.
+DEFAULT_TARGET_POST_LIGHT_FRAMES: int = DEFAULT_TARGET_POST_LIGHT_FRAME_END
 
-# 统一的目标熵常量 = ln(2) * 0.98 ≈ 0.68
-# DiscreteSACAgent、VectorizedSACEnsemble、TrainConfig 共用此值
 DEFAULT_TARGET_ENTROPY: float = 0.4
 
 
@@ -39,8 +44,8 @@ class TrainConfig:
     device: str = "auto"
     seed: int = 0
 
-    pca_dim: int = 6
-    stack_frames: int = 5
+    pca_dim: int = 10
+    stack_frames: int = 3
 
     gamma: float = 0.99
     tau: float = 0.005
@@ -59,6 +64,7 @@ class TrainConfig:
 
     reward_on_action_only: bool = True
     reward_clip: float = 5.0
+    action_penalty_lambda: float = 6
 
     ensemble_n: int = 20
     eval_every: int = 500
@@ -76,10 +82,14 @@ class TrainConfig:
     target_file: Optional[str] = None
     target_post_light_frames: int = DEFAULT_TARGET_POST_LIGHT_FRAMES
 
-    denoise_enabled: bool = True
+    denoise_enabled: bool = False
     denoise_median_kernel: int = 7
     denoise_savgol_window: int = 11
     denoise_savgol_polyorder: int = 3
+
+    inference_guard_enabled: bool = True
+    inference_duty_window_frames: int = 10
+    inference_max_duty_cycle: float = 0.5
 
 
 DEFAULT_TRAIN_CONFIG = TrainConfig()
@@ -116,6 +126,7 @@ def add_train_args(ap: argparse.ArgumentParser, defaults: Optional[TrainConfig] 
 
     ap.add_argument("--reward_on_action_only", action=argparse.BooleanOptionalAction, default=cfg.reward_on_action_only)
     ap.add_argument("--reward_clip", type=float, default=cfg.reward_clip)
+    ap.add_argument("--action_penalty_lambda", type=float, default=cfg.action_penalty_lambda)
 
     ap.add_argument("--ensemble_n", type=int, default=cfg.ensemble_n)
     ap.add_argument("--eval_every", type=int, default=cfg.eval_every)

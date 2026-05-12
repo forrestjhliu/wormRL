@@ -8,34 +8,36 @@
 import json
 import time
 import multiprocessing as mp
+from collections import deque
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-import h5py
 import numpy as np
 import zmq
 
 # ---- sac-package imports ----
 try:
-    from .config import DEFAULT_TRAIN_CONFIG, SIGNAL_SOURCE_CHOICES, TrainConfig
-    from .data_utils import OnlineFeatureProjector, load_offline_neuron_ids
-    from .mainline_replay import (
+    from .config import DEFAULT_TRAIN_CONFIG, RAW_SIGNAL_FIELD
+    from .data_utils import OnlineFeatureProjector
+    from .h5_to_feature import (
         compute_binary_metrics,
         ensemble_action,
         generate_messages_from_h5,
+        load_h5_frame_data,
         load_ensemble_agents,
-        load_light_labels_for_frame_times,
+        make_train_config,
     )
     from .train_sac import resolve_device, train_sac_from_arrays
 except ImportError:
-    from config import DEFAULT_TRAIN_CONFIG, SIGNAL_SOURCE_CHOICES, TrainConfig
-    from data_utils import OnlineFeatureProjector, load_offline_neuron_ids
-    from mainline_replay import (
+    from config import DEFAULT_TRAIN_CONFIG, RAW_SIGNAL_FIELD
+    from data_utils import OnlineFeatureProjector
+    from h5_to_feature import (
         compute_binary_metrics,
         ensemble_action,
         generate_messages_from_h5,
+        load_h5_frame_data,
         load_ensemble_agents,
-        load_light_labels_for_frame_times,
+        make_train_config,
     )
     from train_sac import resolve_device, train_sac_from_arrays
 
@@ -87,6 +89,7 @@ def run_online_workflow(
     target_entropy: float = DEFAULT_TRAIN_CONFIG.target_entropy,
     reward_on_action_only: bool = DEFAULT_TRAIN_CONFIG.reward_on_action_only,
     reward_clip: float = DEFAULT_TRAIN_CONFIG.reward_clip,
+    action_penalty_lambda: float = DEFAULT_TRAIN_CONFIG.action_penalty_lambda,
     target_mode: str = DEFAULT_TRAIN_CONFIG.target_mode,
     target_index: Optional[int] = DEFAULT_TRAIN_CONFIG.target_index,
     target_file: Optional[str] = DEFAULT_TRAIN_CONFIG.target_file,
@@ -100,6 +103,9 @@ def run_online_workflow(
     denoise_median_kernel: int = DEFAULT_TRAIN_CONFIG.denoise_median_kernel,
     denoise_savgol_window: int = DEFAULT_TRAIN_CONFIG.denoise_savgol_window,
     denoise_savgol_polyorder: int = DEFAULT_TRAIN_CONFIG.denoise_savgol_polyorder,
+    inference_guard_enabled: bool = DEFAULT_TRAIN_CONFIG.inference_guard_enabled,
+    inference_duty_window_frames: int = DEFAULT_TRAIN_CONFIG.inference_duty_window_frames,
+    inference_max_duty_cycle: float = DEFAULT_TRAIN_CONFIG.inference_max_duty_cycle,
     # real mode
     max_frames: int = 0,
     labjack_enabled: bool = False,
@@ -126,28 +132,36 @@ def run_online_workflow(
     if mode not in ("dummy", "real"):
         raise ValueError(f"mode must be 'dummy' or 'real', got {mode!r}")
 
+    t0 = time.time()
     device = resolve_device(device)
     h5_path = resolve_input_path(h5_path, "h5")
     out_dir = resolve_output_path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # ---- 1. 生成 ZMQ 消息 + 构建特征矩阵 (训练与推理共用同一 channel) ----
-    print(f"[online] Loading H5: {h5_path}")
-    # 与 run_train_zmq_split 完全一致: H5 → ZMQ 消息 → 特征矩阵 → 降噪 → 训练
-    from sac.mainline_replay import messages_to_feature_matrix
-    all_messages, _ = generate_messages_from_h5(
-        h5_path=h5_path, signal_source=signal_source,
-        signal_field="all_raw_signals", output_channel_sources="red,green,ratio",
-        fill_missing="nan", limit_frames=limit_frames,
+    # ---- 1. Load direct H5 features for training ----
+    print(f"[online] Loading H5 training features: {h5_path}")
+    # Keep the same H5 channel extraction and missing-value policy as dummy messages.
+    signal_field = RAW_SIGNAL_FIELD
+    output_channel_sources = "red,green,ratio"
+    fill_missing = "nan"
+    frame_data = load_h5_frame_data(
+        h5_path=h5_path,
+        signal_source=signal_source,
+        signal_field=signal_field,
+        output_channel_sources=output_channel_sources,
+        channel_index=int(channel_index),
+        fill_missing=fill_missing,
+        limit_frames=limit_frames,
     )
-    frame_times = np.asarray([float(m.get("frame_time", np.nan)) for m in all_messages], dtype=np.float32)
-    light, _ = load_light_labels_for_frame_times(h5_path, frame_times)
-    if limit_frames > 0:
-        light = light[:limit_frames]
+    features = frame_data.features
+    light = frame_data.light
+    neuron_ids = frame_data.neuron_ids
 
-    # 特征矩阵: channel_index 决定了用 fluorescence 的哪一列
-    features, neuron_ids, _ = messages_to_feature_matrix(all_messages, channel_index=int(channel_index))
-    print(f"[online] feature matrix: {features.shape}, light_on={int(light.sum())}, channel={channel_index}")
+    # channel_index selects the same source that online ZMQ fluorescence will use.
+    print(
+        f"[online] feature matrix: {features.shape}, light_on={int(light.sum())}, "
+        f"selected_source={frame_data.meta['selected_output_source']}, channel={channel_index}"
+    )
     np.save(out_dir / "neuron_ids.npy", neuron_ids.astype(np.int64))
 
     # ---- 2. 训练准备 ----
@@ -157,6 +171,14 @@ def run_online_workflow(
         train_features = features[:split_idx]
         train_light = light[:split_idx]
         test_light = light[split_idx:]
+        all_messages, _ = generate_messages_from_h5(
+            h5_path=h5_path,
+            signal_source=signal_source,
+            signal_field=signal_field,
+            output_channel_sources=output_channel_sources,
+            fill_missing=fill_missing,
+            limit_frames=limit_frames,
+        )
         test_messages = all_messages[split_idx:]
         print(f"[online] dummy split: train={len(train_features)}, test={len(test_light)}")
     else:
@@ -167,7 +189,7 @@ def run_online_workflow(
         test_messages = None
         print(f"[online] real mode: train on all {len(train_features)} frames")
 
-    # 训练前全量降噪 (与 run_train_zmq_split 一致)
+    # Optional denoising is applied after H5 loading and before SAC training.
     if denoise_enabled:
         print(f"[online] denoising train features …")
         train_features = batch_denoise_median_sg(
@@ -178,19 +200,34 @@ def run_online_workflow(
         )
 
     # ---- 3. 训练 SAC ----
-    cfg = TrainConfig(
-        h5_path=str(h5_path), signal_source=signal_source, out_dir=str(out_dir),
-        device=device, seed=int(seed), pca_dim=int(pca_dim),
-        stack_frames=int(stack_frames), gamma=float(gamma), tau=float(tau),
-        batch_size=int(batch_size), updates=int(updates),
-        warmup_samples=int(warmup_samples), replay_size=int(replay_size),
-        lr_actor=float(lr_actor), lr_critic=float(lr_critic), lr_alpha=float(lr_alpha),
-        hidden=int(hidden), target_entropy=float(target_entropy),
-        reward_on_action_only=bool(reward_on_action_only), reward_clip=float(reward_clip),
-        ensemble_n=int(ensemble_n), eval_every=int(eval_every),
-        target_mode=str(target_mode), target_index=target_index, target_file=target_file,
-        target_post_light_frames=int(target_post_light_frames),
-        denoise_enabled=False,
+    cfg = make_train_config(
+        h5_path=h5_path,
+        signal_source=signal_source,
+        out_dir=out_dir,
+        device=device,
+        seed=seed,
+        pca_dim=pca_dim,
+        stack_frames=stack_frames,
+        updates=updates,
+        batch_size=batch_size,
+        warmup_samples=warmup_samples,
+        replay_size=replay_size,
+        ensemble_n=ensemble_n,
+        eval_every=eval_every,
+        hidden=hidden,
+        gamma=gamma,
+        tau=tau,
+        lr_actor=lr_actor,
+        lr_critic=lr_critic,
+        lr_alpha=lr_alpha,
+        target_entropy=target_entropy,
+        reward_on_action_only=reward_on_action_only,
+        reward_clip=reward_clip,
+        action_penalty_lambda=action_penalty_lambda,
+        target_mode=target_mode,
+        target_index=target_index,
+        target_file=target_file,
+        target_post_light_frames=target_post_light_frames,
     )
     print(f"[online] Training SAC ensemble ({ensemble_n} agents, {updates} steps, device={device})...")
     train_result = train_sac_from_arrays(train_features, train_light, cfg)
@@ -203,7 +240,7 @@ def run_online_workflow(
         device,
         checkpoint_subdir=checkpoint_subdir,
     )
-    offline_ids = load_offline_neuron_ids(str(h5_path), signal_source=signal_source)
+    offline_ids = neuron_ids
     pca_components = np.load(out_dir / "pca_components.npy").astype(np.float32)
     pca_mean = np.load(out_dir / "pca_mean.npy").astype(np.float32).reshape(-1)
 
@@ -232,6 +269,9 @@ def run_online_workflow(
             zmq_host=zmq_host,
             zmq_port=zmq_port,
             labjack_enabled=labjack_enabled,
+            inference_guard_enabled=inference_guard_enabled,
+            inference_duty_window_frames=inference_duty_window_frames,
+            inference_max_duty_cycle=inference_max_duty_cycle,
         )
     else:
         result = _run_real_inference(
@@ -242,10 +282,34 @@ def run_online_workflow(
             zmq_port=zmq_port,
             max_frames=max_frames,
             labjack_enabled=labjack_enabled,
+            inference_guard_enabled=inference_guard_enabled,
+            inference_duty_window_frames=inference_duty_window_frames,
+            inference_max_duty_cycle=inference_max_duty_cycle,
         )
 
     result["mode"] = mode
     result["out_dir"] = str(out_dir)
+    result["training_data"] = frame_data.meta
+
+    # 构建时间线摘要
+    timeline = {
+        "t_workflow_start_utc": t0,
+        "t_workflow_end_utc": time.time(),
+    }
+    if "t_start_utc" in result:
+        timeline["sac_t_start_utc"] = result["t_start_utc"]
+        timeline["sac_t_end_utc"] = result["t_end_utc"]
+        timeline["sac_elapsed_sec"] = result["elapsed_sec"]
+    result["timeline"] = timeline
+    print(f"[online] Timeline: {json.dumps(timeline, ensure_ascii=False, indent=2)}")
+
+    # 保存推理结果到磁盘
+    result_file = "online_dummy_result.json" if mode == "dummy" else "online_real_result.json"
+    result_path = out_dir / result_file
+    ensure_parent(result_path)
+    with result_path.open("w", encoding="utf-8") as f:
+        json.dump(result, f, ensure_ascii=False, indent=2)
+    print(f"[online] Result saved to {result_path}")
 
     # ---- 6. 闭环实验后分析 ----
     _run_post_analysis(
@@ -263,6 +327,63 @@ def run_online_workflow(
 # Dummy mode: 自发布 + 订阅 + 评估
 # ============================================================
 
+class InferenceActionGuard:
+    """Hard inference-time light safety limits applied after policy voting."""
+
+    def __init__(
+        self,
+        *,
+        enabled: bool,
+        duty_window_frames: int,
+        max_duty_cycle: float,
+    ) -> None:
+        self.enabled = bool(enabled)
+        self.duty_window_frames = max(int(duty_window_frames), 0)
+        self.max_duty_cycle = float(max_duty_cycle)
+        self.history = deque(maxlen=self.duty_window_frames or None)
+        self.blocked_by_reason: Dict[str, int] = {
+            "duty_cap": 0,
+        }
+
+    def filter(self, raw_action: int, frame_index: int) -> Tuple[int, Optional[str]]:
+        final_action = int(raw_action)
+        reason: Optional[str] = None
+
+        if self.enabled and raw_action == 1:
+            if self._would_exceed_duty_cap():
+                final_action = 0
+                reason = "duty_cap"
+
+        if reason is not None:
+            self.blocked_by_reason[reason] += 1
+
+        self._record(final_action, frame_index)
+        return final_action, reason
+
+    def _would_exceed_duty_cap(self) -> bool:
+        if self.duty_window_frames <= 0 or self.max_duty_cycle < 0:
+            return False
+        existing_on = int(sum(self.history))
+        if len(self.history) == self.duty_window_frames and self.history:
+            existing_on -= int(self.history[0])
+        projected_on = existing_on + 1
+        return (projected_on / float(self.duty_window_frames)) > self.max_duty_cycle
+
+    def _record(self, final_action: int, frame_index: int) -> None:
+        is_on = int(final_action == 1)
+        if self.duty_window_frames > 0:
+            self.history.append(is_on)
+
+    def summary(self) -> Dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "duty_window_frames": self.duty_window_frames,
+            "max_duty_cycle": self.max_duty_cycle,
+            "blocked_by_reason": dict(self.blocked_by_reason),
+            "blocked_total": int(sum(self.blocked_by_reason.values())),
+        }
+
+
 def _run_dummy_inference(
     out_dir: Path,
     test_messages: List[dict],
@@ -273,6 +394,9 @@ def _run_dummy_inference(
     zmq_host: str,
     zmq_port: int,
     labjack_enabled: bool = False,
+    inference_guard_enabled: bool = DEFAULT_TRAIN_CONFIG.inference_guard_enabled,
+    inference_duty_window_frames: int = DEFAULT_TRAIN_CONFIG.inference_duty_window_frames,
+    inference_max_duty_cycle: float = DEFAULT_TRAIN_CONFIG.inference_max_duty_cycle,
 ) -> Dict[str, Any]:
     """Dummy 模式: 将测试集发布到 ZMQ, 同时订阅推理, 对比 ground truth。
 
@@ -293,7 +417,9 @@ def _run_dummy_inference(
 
     # ---- 订阅推理 ----
     print(f"[dummy] Starting ZMQ subscriber...")
-    predictions = _subscribe_and_infer(
+    t_start_utc = time.time()
+    t_start_mono = time.monotonic()
+    predictions, guard_stats = _subscribe_and_infer(
         agents=agents, projector=projector,
         action_threshold=action_threshold,
         zmq_host=zmq_host, zmq_port=zmq_port,
@@ -301,7 +427,11 @@ def _run_dummy_inference(
         timeout_extra_sec=10,
         verbose=True,
         labjack_enabled=labjack_enabled,
+        inference_guard_enabled=inference_guard_enabled,
+        inference_duty_window_frames=inference_duty_window_frames,
+        inference_max_duty_cycle=inference_max_duty_cycle,
     )
+    t_end_utc = time.time()
 
     publisher_proc.join(timeout=5)
     if publisher_proc.is_alive():
@@ -331,7 +461,14 @@ def _run_dummy_inference(
           f"f1={metrics.get('f1', 'N/A')}")
 
     # 保存
-    result = {"predictions": [int(p) for p in predictions], "evaluation": metrics}
+    result = {
+        "t_start_utc": float(t_start_utc),
+        "t_end_utc": float(t_end_utc),
+        "elapsed_sec": float(time.monotonic() - t_start_mono),
+        "predictions": [int(p) for p in predictions],
+        "evaluation": metrics,
+        "inference_guard": guard_stats,
+    }
     result_path = out_dir / "online_dummy_result.json"
     ensure_parent(result_path)
     with result_path.open("w", encoding="utf-8") as f:
@@ -352,12 +489,17 @@ def _run_real_inference(
     zmq_port: int,
     max_frames: int,
     labjack_enabled: bool = False,
+    inference_guard_enabled: bool = DEFAULT_TRAIN_CONFIG.inference_guard_enabled,
+    inference_duty_window_frames: int = DEFAULT_TRAIN_CONFIG.inference_duty_window_frames,
+    inference_max_duty_cycle: float = DEFAULT_TRAIN_CONFIG.inference_max_duty_cycle,
 ) -> Dict[str, Any]:
     """Real 模式: 订阅外部 ZMQ, 无限循环推理直到 max_frames。"""
     print(f"[real] Connecting to ZMQ PUB at tcp://{zmq_host}:{zmq_port} ...")
     print(f"[real] max_frames={'∞' if max_frames <= 0 else max_frames}, labjack={labjack_enabled}")
 
-    actions = _subscribe_and_infer(
+    t_start_utc = time.time()
+    t_start_mono = time.monotonic()
+    actions, guard_stats = _subscribe_and_infer(
         agents=agents, projector=projector,
         action_threshold=action_threshold,
         zmq_host=zmq_host, zmq_port=zmq_port,
@@ -365,10 +507,21 @@ def _run_real_inference(
         timeout_extra_sec=None if max_frames <= 0 else 10,
         verbose=True,
         labjack_enabled=labjack_enabled,
+        inference_guard_enabled=inference_guard_enabled,
+        inference_duty_window_frames=inference_duty_window_frames,
+        inference_max_duty_cycle=inference_max_duty_cycle,
     )
+    t_end_utc = time.time()
 
-    return {"num_actions": len(actions), "action1_count": int(sum(1 for a in actions if a == 1)),
-            "actions": actions}
+    return {
+        "t_start_utc": float(t_start_utc),
+        "t_end_utc": float(t_end_utc),
+        "elapsed_sec": float(time.monotonic() - t_start_mono),
+        "num_actions": len(actions),
+        "action1_count": int(sum(1 for a in actions if a == 1)),
+        "actions": actions,
+        "inference_guard": guard_stats,
+    }
 
 
 # ============================================================
@@ -409,7 +562,10 @@ def _subscribe_and_infer(
     timeout_extra_sec: float = 10,
     verbose: bool = False,
     labjack_enabled: bool = True,
-) -> List[int]:
+    inference_guard_enabled: bool = DEFAULT_TRAIN_CONFIG.inference_guard_enabled,
+    inference_duty_window_frames: int = DEFAULT_TRAIN_CONFIG.inference_duty_window_frames,
+    inference_max_duty_cycle: float = DEFAULT_TRAIN_CONFIG.inference_max_duty_cycle,
+) -> Tuple[List[int], Dict[str, Any]]:
     """ZMQ SUB 循环: 逐帧接收 → OnlineFeatureProjector → ensemble 投票。
 
     Args:
@@ -427,6 +583,7 @@ def _subscribe_and_infer(
         from utils.send_labjack_protocol import LabJackProtocolSender
         labjack_sender = LabJackProtocolSender()
         labjack_sender.connect()
+        labjack_sender.send_operations([labjack_sender.make_operation(0, [0, 0, 0, 0, 0, 0, 0, 0])])
         print(f"[subscriber] LabJack output enabled → {labjack_sender.endpoint}")
 
     ctx = zmq.Context.instance()
@@ -434,71 +591,101 @@ def _subscribe_and_infer(
     sock.setsockopt_string(zmq.SUBSCRIBE, "")
     sock.connect(f"tcp://{zmq_host}:{zmq_port}")
 
-    # 为期望帧数估算超时
+    # 为期望帧数估算超时; 无限模式使用阻塞接收
     if expected_frames:
         timeout_ms = int(expected_frames * 40 + timeout_extra_sec * 1000)
         sock.setsockopt(zmq.RCVTIMEO, timeout_ms)
     else:
-        sock.setsockopt(zmq.RCVTIMEO, 2000)
+        sock.setsockopt(zmq.RCVTIMEO, -1)
 
+    action_guard = InferenceActionGuard(
+        enabled=inference_guard_enabled,
+        duty_window_frames=inference_duty_window_frames,
+        max_duty_cycle=inference_max_duty_cycle,
+    )
     actions: List[int] = []
+    raw_actions: List[int] = []
     frame_count = 0
     state_ready_count = 0
 
     print(f"[subscriber] Listening on tcp://{zmq_host}:{zmq_port} ...")
-    while True:
-        if expected_frames and frame_count >= expected_frames:
-            break
+    print(f"[subscriber] inference guard: {json.dumps(action_guard.summary(), ensure_ascii=False)}")
+    try:
+        while True:
+            if expected_frames and frame_count >= expected_frames:
+                break
 
-        try:
-            msg = sock.recv_pyobj()
-        except zmq.Again:
-            print(f"[subscriber] Timeout after {frame_count} frames. Stopping.")
-            break
+            try:
+                msg = sock.recv_pyobj()
+            except zmq.Again:
+                print(f"[subscriber] Timeout after {frame_count} frames. Stopping.")
+                break
 
-        if msg is None:
-            print(f"[subscriber] Received stop signal. Total frames: {frame_count}")
-            break
+            if msg is None:
+                print(f"[subscriber] Received stop signal. Total frames: {frame_count}")
+                break
 
-        if not isinstance(msg, dict):
-            continue
+            if not isinstance(msg, dict):
+                continue
 
-        frame_count += 1
-        state, stats = projector.frame_to_state(msg)
+            frame_count += 1
+            state, stats = projector.frame_to_state(msg)
 
-        if state is None:
-            action = -1
-            p_action1 = 0.0
-        else:
-            state_ready_count += 1
-            action, p_action1 = ensemble_action(agents, state, threshold=float(action_threshold))
+            if state is None:
+                raw_action = -1
+                p_action1 = 0.0
+            else:
+                state_ready_count += 1
+                raw_action, p_action1 = ensemble_action(agents, state, threshold=float(action_threshold))
 
-        actions.append(action)
+            action, block_reason = action_guard.filter(raw_action, frame_count)
 
-        # LabJack 输出: 每个 action=1 独立发送指令
-        if labjack_sender is not None and action == 1:
+            raw_actions.append(raw_action)
+            actions.append(action)
+
+            # LabJack 输出: 每个 action=1 独立发送指令
+            if labjack_sender is not None and action == 1:
+                labjack_sender.send_operations([
+                    labjack_sender.make_operation(1000, [0, 0, 0, 0, 0, 0, 0, 1]),
+                    labjack_sender.make_operation(0, [0, 0, 0, 0, 0, 0, 0, 0]),
+                ])
+                print(f"[subscriber] frame={frame_count:5d}  >>> LIGHT ON (channel 7, 1000ms) <<<")
+
+            if verbose and state is not None:
+                guard_suffix = f"  blocked={block_reason}" if block_reason else ""
+                print(f"[subscriber] frame={frame_count:5d}  "
+                    f"p(light)={p_action1:.4f}  raw_action={raw_action}  "
+                    f"action={action}{guard_suffix}  coverage={stats['coverage_ratio']:.2f}")
+
+            if frame_count % 100 == 0 and not verbose:
+                print(f"[subscriber] {frame_count} frames received, "
+                    f"{state_ready_count} state-ready, "
+                    f"raw_action1_ratio={sum(1 for a in raw_actions if a == 1) / max(1, len(raw_actions)):.3f}, "
+                    f"action1_ratio={sum(1 for a in actions if a == 1) / max(1, len(actions)):.3f}")
+
+    except KeyboardInterrupt:
+        print(f"[subscriber] Interrupted after {frame_count} frames. Stopping.")
+    finally:
+        sock.close()
+        if labjack_sender is not None:
             labjack_sender.send_operations([
-                labjack_sender.make_operation(1000, [0, 0, 0, 0, 0, 0, 0, 1]),
                 labjack_sender.make_operation(0, [0, 0, 0, 0, 0, 0, 0, 0]),
             ])
-            print(f"[subscriber] frame={frame_count:5d}  >>> LIGHT ON (channel 7, 1000ms) <<<")
-
-        if verbose and state is not None:
-            print(f"[subscriber] frame={frame_count:5d}  "
-                  f"p(light)={p_action1:.4f}  action={action}  "
-                  f"coverage={stats['coverage_ratio']:.2f}")
-
-        if frame_count % 100 == 0 and not verbose:
-            print(f"[subscriber] {frame_count} frames received, "
-                  f"{state_ready_count} state-ready, "
-                  f"action1_ratio={sum(1 for a in actions if a == 1) / max(1, len(actions)):.3f}")
-
-    sock.close()
-    if labjack_sender is not None:
-        labjack_sender.close()
+            labjack_sender.close()
+    guard_stats = action_guard.summary()
+    guard_stats.update(
+        {
+            "raw_action1_count": int(sum(1 for a in raw_actions if a == 1)),
+            "final_action1_count": int(sum(1 for a in actions if a == 1)),
+            "raw_action1_ratio": float(sum(1 for a in raw_actions if a == 1) / max(1, len(raw_actions))),
+            "final_action1_ratio": float(sum(1 for a in actions if a == 1) / max(1, len(actions))),
+        }
+    )
     print(f"[subscriber] Done. {frame_count} frames, {state_ready_count} state-ready, "
-          f"action1_count={sum(1 for a in actions if a == 1)}")
-    return actions
+          f"raw_action1_count={guard_stats['raw_action1_count']}, "
+          f"action1_count={guard_stats['final_action1_count']}, "
+          f"blocked={guard_stats['blocked_total']}")
+    return actions, guard_stats
 
 
 # ============================================================
@@ -544,10 +731,18 @@ def _run_post_analysis(
 
 if __name__ == "__main__":
     summary = run_online_workflow(
-        h5_path=Path(r"E:\Ikrma\20260507_WEN1280_OptoAct-AWCON_Immobilized\realtime_results\post_analyze_train_20260507_18-10-25/data_loader_saved.h5"),
-        out_dir=Path(r"E:\Ikrma\20260507_WEN1280_OptoAct-AWCON_Immobilized\realtime_results\post_analyze_train_20260507_18-10-25"),
-        mode="real",
-        limit_frames=0,
+        h5_path=Path(DEFAULT_TRAIN_CONFIG.h5_path),
+        out_dir=Path("outputs/dummy_test"),
+        mode="dummy",
+        zmq_host="127.0.0.1",
+        zmq_port=33091,
+        signal_source=DEFAULT_TRAIN_CONFIG.signal_source,
+        channel_index=1,
+        max_frames=0,
         labjack_enabled=True,
+        updates=DEFAULT_TRAIN_CONFIG.updates,
+        ensemble_n=DEFAULT_TRAIN_CONFIG.ensemble_n,
+        device=DEFAULT_TRAIN_CONFIG.device,
+        analyze_h5=None,
     )
-    print(f"Done. Eval: {summary.get('evaluation', {})}")
+    print(f"Done. Summary keys: {sorted(summary.keys())}")

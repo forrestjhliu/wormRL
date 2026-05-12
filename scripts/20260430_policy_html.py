@@ -3,7 +3,7 @@
 The report reconstructs the online DQN feature space from the 971-frame
 training H5, uses the training-time mean_last target, then projects the full
 closed-loop experiment into the same PCA/stacked-state space. The primary
-panel shows smoothed closed-loop activity projected onto PC1-PC6. Frame 1163
+panel shows raw closed-loop activity projected onto PC1-PC6. Frame 1163
 is treated as the start of the trained-policy test/deployment phase.
 
 Outputs:
@@ -31,7 +31,7 @@ HTML_OUT = OUT_DIR / "target_policy_effect_interactive.html"
 SUMMARY_OUT = OUT_DIR / "target_policy_effect_summary.json"
 
 SIGNAL_SOURCE = "green"
-SIGNAL_FIELD = "smoothed_signals"
+SIGNAL_FIELD = "all_raw_signals"
 PCA_DIM = 6
 STACK_FRAMES = 5
 TARGET_MODE = "mean_last"
@@ -41,6 +41,7 @@ LAG_SWEEP_MAX_FRAMES = 60
 TRAIN_CUTOFF_FRAME = 971.0
 RL_TEST_START_FRAME = 1163.0
 REWARD_HORIZON = 3
+GAMMA = 0.99
 EVENT_BEFORE_FRAMES = 3
 EVENT_AFTER_FRAMES = 5
 PC_COLORS = ("#2563eb", "#dc2626", "#16a34a", "#7c3aed", "#f59e0b", "#0891b2")
@@ -407,7 +408,7 @@ def build_summary(
         "pca_dim": PCA_DIM,
         "stack_frames": STACK_FRAMES,
         "target_mode": TARGET_MODE,
-        "target_description": "Mean of the last five valid stacked states from the 971-frame training H5 smoothed signal field, matching sac.data_utils mean_last.",
+        "target_description": "Mean of the last five valid stacked states from the 971-frame training H5 raw signal field, matching sac.data_utils mean_last.",
         "target_mean_last_k": TARGET_MEAN_LAST_K,
         "target_sample_count": int(target_metadata["target_sample_count"]),
         "target_state_end_times_in_training": target_metadata["target_frame_times"],
@@ -574,7 +575,7 @@ def build_html_report() -> dict:
     summary["pc_waterfall"] = {
         "source_h5": CLOSED_LOOP_H5,
         "signal_field": SIGNAL_FIELD,
-        "trace": "closed-loop smoothed signal projected with training PCA",
+        "trace": "closed-loop raw signal projected with training PCA",
         "pc_centers_subtracted_for_display": pc_centers.astype(float).tolist(),
         "pc_vertical_offset": float(pc_y_offset),
         "pca_explained_variance_percent": pca_variance_percent.astype(float).tolist(),
@@ -1044,7 +1045,7 @@ def build_html_report() -> dict:
     fig.update_xaxes(title_text="Distance before event", row=7, col=1)
     fig.update_yaxes(title_text="Distance after event", row=7, col=1)
     fig.update_xaxes(title_text="Frame / time", row=8, col=1)
-    fig.update_yaxes(title_text="Population mean smoothed green signal", row=8, col=1)
+    fig.update_yaxes(title_text="Population mean raw green signal", row=8, col=1)
     fig.update_layout(
         scene={
             "xaxis": {"title": {"text": "PC1", "font": {"size": 20}}, "tickfont": {"size": 16}},
@@ -1063,7 +1064,7 @@ def build_html_report() -> dict:
         "event_effects": event_rows,
         "notes": [
             "Positive before-to-after improvement means the trajectory is closer to target after the event.",
-            "Target matches sac.data_utils mode=mean_last: mean of the last five valid stacked training states from smoothed_signals.",
+            "Target matches sac.data_utils mode=mean_last: mean of the last five valid stacked training states from all_raw_signals.",
             "The first panel subtracts each PC median only for waterfall display; hover values report raw PC scores.",
             "Lag sweep is observational: it shows timing relative to light events, not causal proof.",
             "PCA sign is arbitrary; distances and relative trajectories are computed consistently in the reconstructed basis.",

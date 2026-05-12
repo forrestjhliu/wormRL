@@ -1,17 +1,27 @@
 import argparse
 import json
 import os
+import time
 import warnings
+from pathlib import Path
 from typing import Any, Optional
 
 import numpy as np
+import zmq
 
 try:
-    from .config import SIGNAL_SOURCE_CHOICES, TARGET_MODE_CHOICES, TrainConfig
-    from .data_utils import build_states, compute_reward_signal, load_h5, select_target
+    from .config import RAW_SIGNAL_FIELD, SIGNAL_FIELD_CHOICES, SIGNAL_SOURCE_CHOICES, TARGET_MODE_CHOICES, TrainConfig
+    from .data_utils import compute_reward_signal
+    from .h5_to_feature import generate_messages_from_h5, load_light_labels_for_frame_times, messages_to_feature_matrix
 except ImportError:
-    from config import SIGNAL_SOURCE_CHOICES, TARGET_MODE_CHOICES, TrainConfig
-    from data_utils import build_states, compute_reward_signal, load_h5, select_target
+    from config import RAW_SIGNAL_FIELD, SIGNAL_FIELD_CHOICES, SIGNAL_SOURCE_CHOICES, TARGET_MODE_CHOICES, TrainConfig
+    from data_utils import compute_reward_signal
+    from h5_to_feature import generate_messages_from_h5, load_light_labels_for_frame_times, messages_to_feature_matrix
+
+try:
+    from utils.filter import batch_denoise_median_sg
+except ImportError:
+    batch_denoise_median_sg = None
 
 
 def find_most_light_responsive_neuron(ratio: np.ndarray, e: np.ndarray) -> dict[str, Any]:
@@ -146,19 +156,12 @@ def decide_actions(
     cooldown = 0
 
     for t, v in enumerate(neuron_trace):
-        if not np.isfinite(v):
-            if cooldown > 0:
-                cooldown -= 1
-            continue
-
-        err = target_value - float(v)
-        if abs(err) <= deadband:
-            raw_action = 0
-        else:
-            if light_effect_direction >= 0:
-                raw_action = 1 if err > 0 else 0
-            else:
-                raw_action = 1 if err < 0 else 0
+        raw_action = decide_action_for_value(
+            value=float(v),
+            target_value=target_value,
+            light_effect_direction=light_effect_direction,
+            deadband=deadband,
+        )
 
         if cooldown > 0:
             actions[t] = 0
@@ -171,10 +174,175 @@ def decide_actions(
     return actions
 
 
+def decide_action_for_value(
+    value: float,
+    target_value: float,
+    light_effect_direction: int,
+    deadband: float,
+) -> int:
+    """Return one naive light action for one scalar neuron value."""
+    if not np.isfinite(value):
+        return 0
+
+    err = float(target_value) - float(value)
+    if abs(err) <= float(deadband):
+        return 0
+
+    if int(light_effect_direction) >= 0:
+        return int(1 if err > 0 else 0)
+    return int(1 if err < 0 else 0)
+
+
 def finite_mean(x: np.ndarray) -> float:
     arr = np.asarray(x, dtype=np.float32).reshape(-1)
     arr = arr[np.isfinite(arr)]
     return float(arr.mean()) if arr.size > 0 else float("nan")
+
+
+def load_training_data_like_sac(
+    *,
+    h5_path: str,
+    signal_source: str,
+    signal_field: str,
+    output_channel_sources: Optional[str],
+    fill_missing: str,
+    limit_frames: int,
+    channel_index: int,
+    denoise_enabled: bool,
+    denoise_median_kernel: int,
+    denoise_savgol_window: int,
+    denoise_savgol_polyorder: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
+    """Build the naive-policy training matrix through the same ZMQ path used by SAC."""
+    messages, generation_meta = generate_messages_from_h5(
+        h5_path=Path(h5_path),
+        signal_source=signal_source,
+        signal_field=signal_field,
+        output_channel_sources=output_channel_sources,
+        fill_missing=fill_missing,
+        limit_frames=int(limit_frames),
+    )
+    if len(messages) < 2:
+        raise ValueError(f"Too few generated ZMQ messages: {len(messages)}")
+
+    frame_times = np.asarray([float(m.get("frame_time", np.nan)) for m in messages], dtype=np.float32)
+    light, light_intervals = load_light_labels_for_frame_times(Path(h5_path), frame_times)
+    features, neuron_ids, coverage = messages_to_feature_matrix(messages, channel_index=int(channel_index))
+
+    if denoise_enabled:
+        if batch_denoise_median_sg is None:
+            raise RuntimeError("denoise_enabled=True but utils.filter.batch_denoise_median_sg is unavailable.")
+        features = batch_denoise_median_sg(
+            features.copy(),
+            median_kernel=int(denoise_median_kernel),
+            savgol_window=int(denoise_savgol_window),
+            savgol_polyorder=int(denoise_savgol_polyorder),
+        )
+
+    meta = {
+        "source": "sac_zmq_path",
+        "signal_source": signal_source,
+        "signal_field": signal_field,
+        "output_channel_sources": generation_meta.get("output_channel_sources"),
+        "fill_missing": fill_missing,
+        "limit_frames": int(limit_frames),
+        "channel_index": int(channel_index),
+        "messages": int(len(messages)),
+        "neurons": int(neuron_ids.shape[0]),
+        "mean_coverage_ratio": float(np.mean(coverage)) if coverage.size else 0.0,
+        "median_coverage_ratio": float(np.median(coverage)) if coverage.size else 0.0,
+        "light_interval_count": int(np.asarray(light_intervals).shape[0]),
+        "denoise_enabled": bool(denoise_enabled),
+        "denoise_median_kernel": int(denoise_median_kernel),
+        "denoise_savgol_window": int(denoise_savgol_window),
+        "denoise_savgol_polyorder": int(denoise_savgol_polyorder),
+    }
+    return features, light, neuron_ids.astype(np.int64), meta
+
+
+def select_naive_policy_parameters(
+    ratio: np.ndarray,
+    e: np.ndarray,
+    neuron_ids: np.ndarray,
+    *,
+    neuron_index: Optional[int],
+    neuron_id: Optional[int],
+    target_value_arg: Optional[float],
+    target_last_k: int,
+    deadband_arg: Optional[float],
+    deadband_scale: float,
+) -> dict[str, Any]:
+    responsive = find_most_light_responsive_neuron(ratio, e)
+
+    if neuron_id is not None:
+        matches = np.flatnonzero(np.asarray(neuron_ids, dtype=np.int64) == int(neuron_id))
+        if matches.size == 0:
+            raise ValueError(f"--neuron_id not found in ZMQ neuron IDs: {neuron_id}")
+        selected_idx = int(matches[0])
+    elif neuron_index is not None:
+        selected_idx = int(neuron_index)
+    else:
+        selected_idx = int(responsive["neuron_index"])
+
+    if selected_idx < 0 or selected_idx >= ratio.shape[1]:
+        raise ValueError(f"selected neuron index out of range: {selected_idx}, valid=[0, {ratio.shape[1]-1}]")
+
+    selected_effect = estimate_light_effect_for_neuron(ratio, e, selected_idx)
+    selected_trace = ratio[:, selected_idx]
+    finite_trace = selected_trace[np.isfinite(selected_trace)]
+    if finite_trace.size == 0:
+        raise ValueError(f"Selected neuron index {selected_idx} has no finite values.")
+
+    if target_value_arg is None:
+        finite_idx = np.flatnonzero(np.isfinite(selected_trace))
+        k = max(1, min(int(target_last_k), finite_idx.shape[0]))
+        target_value = finite_mean(selected_trace[finite_idx[-k:]])
+    else:
+        target_value = float(target_value_arg)
+
+    if deadband_arg is None:
+        trace_std = float(np.nanstd(selected_trace))
+        if not np.isfinite(trace_std) or trace_std <= 0:
+            trace_std = 1.0
+        deadband = float(deadband_scale) * trace_std
+    else:
+        deadband = float(deadband_arg)
+
+    return {
+        "responsive": responsive,
+        "selected_effect": selected_effect,
+        "selected_idx": int(selected_idx),
+        "selected_neuron_id": int(np.asarray(neuron_ids, dtype=np.int64)[selected_idx]),
+        "target_value": float(target_value),
+        "deadband": float(deadband),
+    }
+
+
+def extract_online_neuron_value(message: dict, neuron_id: int, channel_index: int) -> float:
+    fluorescence = np.asarray(message.get("fluorescence"), dtype=np.float32)
+    online_ids = np.asarray(message.get("neuron_pred_ids", []), dtype=np.float64).reshape(-1)
+    if fluorescence.ndim == 1:
+        if int(channel_index) != 0:
+            raise ValueError(f"channel_index={channel_index} but message fluorescence is 1D")
+        values = fluorescence.reshape(-1)
+    elif fluorescence.ndim >= 2:
+        if int(channel_index) < 0 or int(channel_index) >= fluorescence.shape[1]:
+            raise ValueError(
+                f"channel_index out of range: {channel_index}, available=[0,{fluorescence.shape[1] - 1}]"
+            )
+        values = fluorescence[:, int(channel_index)].reshape(-1)
+    else:
+        raise ValueError(f"unexpected fluorescence shape: {fluorescence.shape}")
+
+    count = min(values.shape[0], online_ids.shape[0])
+    for row_idx in range(count):
+        raw_id = online_ids[row_idx]
+        if not (np.isfinite(raw_id) and np.isclose(raw_id, round(raw_id))):
+            continue
+        if int(round(float(raw_id))) == int(neuron_id):
+            value = float(values[row_idx])
+            return value if np.isfinite(value) else float("nan")
+    return float("nan")
 
 
 def compute_offline_metrics(
@@ -359,6 +527,198 @@ def save_diagnostics_plot(
     return path
 
 
+def run_naive_online_inference(
+    *,
+    h5_path: str,
+    signal_source: str,
+    out_dir: str,
+    zmq_host: str = "127.0.0.1",
+    zmq_port: int = 33091,
+    channel_index: int = 0,
+    duration_sec: float = 300.0,
+    labjack_enabled: bool = False,
+    signal_field: str = RAW_SIGNAL_FIELD,
+    output_channel_sources: Optional[str] = "red,green,ratio",
+    fill_missing: str = "nan",
+    limit_frames: int = 0,
+    denoise_enabled: bool = False,
+    denoise_median_kernel: int = 7,
+    denoise_savgol_window: int = 11,
+    denoise_savgol_polyorder: int = 3,
+    neuron_index: Optional[int] = None,
+    neuron_id: Optional[int] = None,
+    target_value_arg: Optional[float] = None,
+    target_last_k: int = 50,
+    deadband_arg: Optional[float] = None,
+    deadband_scale: float = 0.1,
+    cooldown_steps: int = 0,
+) -> dict[str, Any]:
+    """Load data, select most light-responsive neuron, run ZMQ real-time inference.
+
+    Saves ``naive_online_result.json`` to ``out_dir``.
+    """
+    os.makedirs(out_dir, exist_ok=True)
+
+    # ---- 1. Load data ----
+    print("[naive-online] Loading training data...")
+    ratio, e, neuron_ids, meta = load_training_data_like_sac(
+        h5_path=h5_path,
+        signal_source=signal_source,
+        signal_field=signal_field,
+        output_channel_sources=output_channel_sources,
+        fill_missing=fill_missing,
+        limit_frames=int(limit_frames),
+        channel_index=int(channel_index),
+        denoise_enabled=bool(denoise_enabled),
+        denoise_median_kernel=int(denoise_median_kernel),
+        denoise_savgol_window=int(denoise_savgol_window),
+        denoise_savgol_polyorder=int(denoise_savgol_polyorder),
+    )
+    print(f"[naive-online] feature matrix: {ratio.shape}, light_on={int(e.sum())}, channel={channel_index}")
+
+    # ---- 2. Select policy ----
+    policy = select_naive_policy_parameters(
+        ratio,
+        e,
+        neuron_ids,
+        neuron_index=neuron_index,
+        neuron_id=neuron_id,
+        target_value_arg=target_value_arg,
+        target_last_k=int(target_last_k),
+        deadband_arg=deadband_arg,
+        deadband_scale=float(deadband_scale),
+    )
+    selected_idx = int(policy["selected_idx"])
+    selected_id = int(policy["selected_neuron_id"])
+    selected_effect = policy["selected_effect"]
+    light_effect_direction = int(selected_effect["light_effect_direction"])
+    target_value = float(policy["target_value"])
+    deadband = float(policy["deadband"])
+
+    print(
+        "[naive-online] selected most-responsive neuron: "
+        f"index={selected_idx}, id={selected_id}, "
+        f"effect={float(selected_effect['effect_size']):.6f}, "
+        f"direction={light_effect_direction}, target={target_value:.6f}, deadband={deadband:.6f}"
+    )
+    print(f"[naive-online] running for {float(duration_sec):.1f}s, labjack={labjack_enabled}")
+
+    # ---- 3. Setup ZMQ SUB + optional LabJack ----
+    labjack_sender = None
+    if labjack_enabled:
+        from utils.send_labjack_protocol import LabJackProtocolSender
+        labjack_sender = LabJackProtocolSender()
+        labjack_sender.connect()
+        labjack_sender.send_operations([labjack_sender.make_operation(0, [0, 0, 0, 0, 0, 0, 0, 0])])
+        print(f"[naive-online] LabJack output enabled -> {labjack_sender.endpoint}")
+
+    ctx = zmq.Context.instance()
+    sock = ctx.socket(zmq.SUB)
+    sock.setsockopt_string(zmq.SUBSCRIBE, "")
+    sock.setsockopt(zmq.RCVTIMEO, 2000)
+    sock.connect(f"tcp://{zmq_host}:{int(zmq_port)}")
+    print(f"[naive-online] listening on tcp://{zmq_host}:{int(zmq_port)}")
+
+    # ---- 4. Inference loop ----
+    frames = 0
+    matched_frames = 0
+    action1_count = 0
+    cooldown = 0
+    t_start_mono = time.monotonic()
+    t_start_utc = time.time()
+
+    try:
+        while (time.monotonic() - t_start_mono) < float(duration_sec):
+            try:
+                msg = sock.recv_pyobj()
+            except zmq.Again:
+                continue
+
+            if msg is None:
+                break
+            if not isinstance(msg, dict):
+                continue
+
+            frames += 1
+            value = extract_online_neuron_value(msg, selected_id, int(channel_index))
+            matched_frames += int(np.isfinite(value))
+            raw_action = decide_action_for_value(
+                value=value,
+                target_value=target_value,
+                light_effect_direction=light_effect_direction,
+                deadband=deadband,
+            )
+
+            if cooldown > 0:
+                action = 0
+                cooldown -= 1
+            else:
+                action = int(raw_action)
+                if action == 1 and int(cooldown_steps) > 0:
+                    cooldown = int(cooldown_steps)
+
+            if action == 1 and labjack_sender is not None:
+                labjack_sender.send_operations([
+                    labjack_sender.make_operation(1000, [0, 0, 0, 0, 0, 0, 0, 1]),
+                    labjack_sender.make_operation(0, [0, 0, 0, 0, 0, 0, 0, 0]),
+                ])
+                action1_count += 1
+                print(
+                    f"[naive-online] frame={frames:5d} value={value:.6f} "
+                    ">>> LIGHT ON (channel 7, 1000ms) <<<"
+                )
+            elif frames % 100 == 0:
+                print(
+                    f"[naive-online] frames={frames}, matched={matched_frames}, "
+                    f"action1_ratio={action1_count / max(1, frames):.3f}"
+                )
+    except KeyboardInterrupt:
+        print("[naive-online] interrupted")
+        interrupted = True
+    else:
+        interrupted = False
+    finally:
+        sock.close()
+        if labjack_sender is not None:
+            labjack_sender.send_operations([
+                labjack_sender.make_operation(0, [0, 0, 0, 0, 0, 0, 0, 0]),
+            ])
+            labjack_sender.close()
+        print("[naive-online] cleanup complete")
+
+    t_end_utc = time.time()
+    online_result = {
+        "mode": "online",
+        "interrupted": bool(interrupted),
+        "t_start_utc": float(t_start_utc),
+        "t_end_utc": float(t_end_utc),
+        "elapsed_sec": float(time.monotonic() - t_start_mono),
+        "frames": int(frames),
+        "matched_frames": int(matched_frames),
+        "action1_count": int(action1_count),
+        "action1_ratio": float(action1_count / max(1, frames)),
+    }
+    summary = {
+        "h5_path": h5_path,
+        "signal_source": signal_source,
+        "channel_index": int(channel_index),
+        "duration_sec": float(duration_sec),
+        "training_data": meta,
+        "policy": policy,
+        "online": online_result,
+    }
+
+    out_path = os.path.join(out_dir, "naive_online_result.json")
+    with open(out_path, "w", encoding="utf-8") as writer:
+        json.dump(summary, writer, ensure_ascii=False, indent=2)
+    print(f"[naive-online] saved summary: {out_path}")
+    print(f"[naive-online] selected neuron ID: {selected_id}, "
+          f"action1_count={action1_count}, frames={frames}")
+    if interrupted:
+        raise KeyboardInterrupt
+    return summary
+
+
 def parse_args() -> argparse.Namespace:
     defaults = TrainConfig()
     ap = argparse.ArgumentParser(description="Naive baseline policy for comparing against RL policy.")
@@ -372,20 +732,25 @@ def parse_args() -> argparse.Namespace:
         help="Neural signal source in data_loader_saved.h5.",
     )
     ap.add_argument("--out_dir", type=str, default=os.path.join("outputs", "runs_naive_policy"), help="Output directory.")
-
-    ap.add_argument("--pca_dim", type=int, default=defaults.pca_dim)
-    ap.add_argument("--stack_frames", type=int, default=defaults.stack_frames)
-    ap.add_argument("--target_mode", type=str, default=defaults.target_mode, choices=TARGET_MODE_CHOICES)
-    ap.add_argument("--target_index", type=int, default=defaults.target_index)
-    ap.add_argument("--target_file", type=str, default=defaults.target_file)
+    ap.add_argument("--signal_field", "--signal-field", type=str, default=RAW_SIGNAL_FIELD, choices=SIGNAL_FIELD_CHOICES)
+    ap.add_argument("--output_channel_sources", "--output-channel-sources", type=str, default="red,green,ratio")
+    ap.add_argument("--fill_missing", "--fill-missing", type=str, default="nan", choices=("nan", "zero", "ffill"))
+    ap.add_argument("--limit_frames", "--limit-frames", type=int, default=0)
     ap.add_argument(
-        "--reward_on_action_only",
-        action=argparse.BooleanOptionalAction,
-        default=defaults.reward_on_action_only,
-        help="Use reward gating by action (same as RL training).",
+        "--channel_index",
+        "--channel-index",
+        type=int,
+        default=1,
+        help="Which ZMQ fluorescence column to use (0=red, 1=green, 2=ratio).",
     )
 
+    ap.add_argument("--denoise_enabled", action=argparse.BooleanOptionalAction, default=defaults.denoise_enabled)
+    ap.add_argument("--denoise_median_kernel", type=int, default=defaults.denoise_median_kernel)
+    ap.add_argument("--denoise_savgol_window", type=int, default=defaults.denoise_savgol_window)
+    ap.add_argument("--denoise_savgol_polyorder", type=int, default=defaults.denoise_savgol_polyorder)
+
     ap.add_argument("--neuron_index", type=int, default=None, help="Force selected neuron index; skip auto-search.")
+    ap.add_argument("--neuron_id", type=int, default=None, help="Force selected neuron ID; preferred for ZMQ/online use.")
     ap.add_argument(
         "--target_value",
         type=float,
@@ -402,122 +767,43 @@ def parse_args() -> argparse.Namespace:
     )
     ap.add_argument("--deadband_scale", type=float, default=0.1, help="Scale for auto deadband.")
     ap.add_argument("--cooldown_steps", type=int, default=0, help="Suppress immediate repeated lights.")
+
+    # ZMQ / LabJack
+    ap.add_argument("--zmq_host", type=str, default="127.0.0.1", help="ZMQ PUB host.")
+    ap.add_argument("--zmq_port", type=int, default=33091, help="ZMQ PUB port.")
+    ap.add_argument("--labjack_enabled", action=argparse.BooleanOptionalAction, default=True,
+                    help="Enable LabJack light stimulation.")
+    ap.add_argument("--duration_sec", type=float, default=300.0, help="Inference duration in seconds.")
     return ap.parse_args()
 
 
 def main() -> None:
     args = parse_args()
-    os.makedirs(args.out_dir, exist_ok=True)
-
-    ratio, e = load_h5(args.h5_path, signal_source=args.signal_source)
-    states, _ = build_states(ratio, pca_dim=args.pca_dim, stack_frames=args.stack_frames)
-    cfg_defaults = TrainConfig()
-    target_state = select_target(
-        states,
-        args.target_mode,
-        args.target_index,
-        args.target_file,
-        e_t=e,
-        post_light_frames=cfg_defaults.target_post_light_frames,
-    )
-
-    responsive = find_most_light_responsive_neuron(ratio, e)
-    selected_idx = int(responsive["neuron_index"])
-    if args.neuron_index is not None:
-        selected_idx = int(args.neuron_index)
-        if selected_idx < 0 or selected_idx >= ratio.shape[1]:
-            raise ValueError(f"--neuron_index out of range: {selected_idx}, valid=[0, {ratio.shape[1]-1}]")
-        selected_effect = estimate_light_effect_for_neuron(ratio, e, selected_idx)
-    else:
-        selected_effect = estimate_light_effect_for_neuron(ratio, e, selected_idx)
-
-    selected_trace = ratio[:, selected_idx]
-    finite_trace = selected_trace[np.isfinite(selected_trace)]
-    if finite_trace.size == 0:
-        raise ValueError(f"Selected neuron {selected_idx} has no finite values.")
-
-    if args.target_value is None:
-        finite_idx = np.flatnonzero(np.isfinite(selected_trace))
-        k = max(1, min(int(args.target_last_k), finite_idx.shape[0]))
-        target_value = finite_mean(selected_trace[finite_idx[-k:]])
-    else:
-        target_value = float(args.target_value)
-
-    if args.deadband is None:
-        trace_std = float(np.nanstd(selected_trace))
-        if not np.isfinite(trace_std) or trace_std <= 0:
-            trace_std = 1.0
-        deadband = float(args.deadband_scale) * trace_std
-    else:
-        deadband = float(args.deadband)
-
-    actions_pred = decide_actions(
-        neuron_trace=selected_trace,
-        target_value=target_value,
-        light_effect_direction=int(selected_effect["light_effect_direction"]),
-        deadband=deadband,
+    run_naive_online_inference(
+        h5_path=args.h5_path,
+        signal_source=args.signal_source,
+        out_dir=args.out_dir,
+        zmq_host=args.zmq_host,
+        zmq_port=args.zmq_port,
+        channel_index=int(args.channel_index),
+        duration_sec=float(args.duration_sec),
+        labjack_enabled=bool(args.labjack_enabled),
+        signal_field=args.signal_field,
+        output_channel_sources=args.output_channel_sources,
+        fill_missing=args.fill_missing,
+        limit_frames=int(args.limit_frames),
+        denoise_enabled=bool(args.denoise_enabled),
+        denoise_median_kernel=int(args.denoise_median_kernel),
+        denoise_savgol_window=int(args.denoise_savgol_window),
+        denoise_savgol_polyorder=int(args.denoise_savgol_polyorder),
+        neuron_index=args.neuron_index,
+        neuron_id=args.neuron_id,
+        target_value_arg=args.target_value,
+        target_last_k=int(args.target_last_k),
+        deadband_arg=args.deadband,
+        deadband_scale=float(args.deadband_scale),
         cooldown_steps=int(args.cooldown_steps),
     )
-
-    metrics = compute_offline_metrics(
-        ratio=ratio,
-        e=e,
-        selected_idx=selected_idx,
-        target_value=target_value,
-        actions_pred=actions_pred,
-        states=states,
-        target_state=target_state,
-        reward_on_action_only=bool(args.reward_on_action_only),
-    )
-
-    plot_path = save_diagnostics_plot(
-        out_dir=args.out_dir,
-        ratio=ratio,
-        e=e,
-        selected_idx=selected_idx,
-        target_value=target_value,
-        actions_pred=actions_pred,
-        metrics=metrics,
-        states=states,
-        target_state=target_state,
-        reward_on_action_only=bool(args.reward_on_action_only),
-    )
-
-    np.save(os.path.join(args.out_dir, "naive_policy_actions.npy"), actions_pred.astype(np.int64))
-
-    summary = {
-        "h5_path": args.h5_path,
-        "out_dir": args.out_dir,
-        "pca_dim": int(args.pca_dim),
-        "stack_frames": int(args.stack_frames),
-        "target_mode": args.target_mode,
-        "target_index": args.target_index,
-        "target_file": args.target_file,
-        "reward_on_action_only": bool(args.reward_on_action_only),
-        "selected_neuron_index": int(selected_idx),
-        "selected_neuron_target_value": float(target_value),
-        "deadband": float(deadband),
-        "cooldown_steps": int(args.cooldown_steps),
-        "responsive_neuron_search": responsive,
-        "selected_neuron_effect": selected_effect,
-        "metrics": metrics,
-        "diagnostics_plot": plot_path,
-    }
-
-    with open(os.path.join(args.out_dir, "naive_policy_summary.json"), "w", encoding="utf-8") as f:
-        json.dump(summary, f, ensure_ascii=False, indent=2)
-
-    print("Naive policy baseline finished.")
-    print(f"Output dir: {args.out_dir}")
-    print(f"Selected neuron index: {selected_idx}")
-    print(f"Target value: {target_value:.6f}")
-    print(f"Deadband: {deadband:.6f}")
-    print(f"Pseudo reward mean (naive): {metrics['pseudo_reward_mean_pred']:.6f}")
-    print(f"Pseudo reward mean (recorded): {metrics['pseudo_reward_mean_recorded']:.6f}")
-    print(f"Pseudo reward lift mean (naive): {metrics['pseudo_reward_lift_mean_pred']:.6f}")
-    print(f"Pseudo reward lift mean (recorded): {metrics['pseudo_reward_lift_mean_recorded']:.6f}")
-    if plot_path is not None:
-        print(f"Diagnostics figure: {plot_path}")
 
 
 if __name__ == "__main__":

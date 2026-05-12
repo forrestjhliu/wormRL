@@ -173,6 +173,8 @@ class OnlineTrainer:
         # Only give reward if action was light on
         if action == 0:
             reward = 0.0
+        else:
+            reward = reward - self.config.action_penalty_lambda
 
         # Clip reward
         if self.config.reward_clip > 0:

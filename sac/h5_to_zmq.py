@@ -7,9 +7,9 @@ import h5py
 import numpy as np
 
 try:
-    from .config import DEFAULT_SIGNAL_SOURCE
+    from .config import DEFAULT_SIGNAL_SOURCE, RAW_SIGNAL_FIELD
 except ImportError:
-    from config import DEFAULT_SIGNAL_SOURCE
+    from config import DEFAULT_SIGNAL_SOURCE, RAW_SIGNAL_FIELD
 
 try:
     import zmq
@@ -197,7 +197,7 @@ def generate_virtual_zmq(
     output_pkl: str = "outputs/virtual_zmq_messages_same_worm.pkl",
     signal_source: str = DEFAULT_SIGNAL_SOURCE,
     output_channel_sources: str = "red,green,ratio",
-    signal_field: str = "all_raw_signals",
+    signal_field: str = RAW_SIGNAL_FIELD,
     fill_missing: str = "nan",
     limit_frames: int = 0,
     publish: bool = False,
@@ -220,7 +220,7 @@ def generate_virtual_zmq(
     output_channel_sources : str
         三个逗号分隔的输出通道来源，顺序为 [red, green, ratio]，如 "red,green,ratio"。
     signal_field : str
-        H5 表中使用的信号字段名 (all_raw_signals / post_processed_signal)。
+        H5 table signal field. Only all_raw_signals is supported.
     fill_missing : str
         缺失值处理策略 (nan/zero/ffill)。
     limit_frames : int
@@ -241,6 +241,13 @@ def generate_virtual_zmq(
     List[dict]
         生成的消息字典列表。
     """
+    signal_field = str(signal_field).strip()
+    if signal_field != RAW_SIGNAL_FIELD:
+        raise ValueError(
+            f"Only raw H5 signals are supported for virtual ZMQ generation: "
+            f"signal_field must be {RAW_SIGNAL_FIELD!r}, got {signal_field!r}."
+        )
+
     h5_path_resolved = resolve_input_path(Path(h5_path), "h5")
     output_pkl_resolved = resolve_output_path(Path(output_pkl))
     src0, src1, src2 = parse_output_sources(output_channel_sources)

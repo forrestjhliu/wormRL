@@ -7,10 +7,20 @@ import numpy as np
 from sklearn.decomposition import PCA
 
 try:
-    from .config import DEFAULT_SIGNAL_SOURCE, DEFAULT_TARGET_POST_LIGHT_FRAMES, SIGNAL_SOURCE_CHOICES
+    from .config import (
+        DEFAULT_SIGNAL_SOURCE,
+        DEFAULT_TARGET_POST_LIGHT_FRAME_START,
+        DEFAULT_TARGET_POST_LIGHT_FRAMES,
+        SIGNAL_SOURCE_CHOICES,
+    )
     from .sac_agent import Replay
 except ImportError:
-    from config import DEFAULT_SIGNAL_SOURCE, DEFAULT_TARGET_POST_LIGHT_FRAMES, SIGNAL_SOURCE_CHOICES
+    from config import (
+        DEFAULT_SIGNAL_SOURCE,
+        DEFAULT_TARGET_POST_LIGHT_FRAME_START,
+        DEFAULT_TARGET_POST_LIGHT_FRAMES,
+        SIGNAL_SOURCE_CHOICES,
+    )
     from sac_agent import Replay
 
 try:
@@ -200,6 +210,39 @@ def project_states_with_pca(
     return states
 
 
+def resolve_post_light_frame_offsets(
+    post_light_frames: int = DEFAULT_TARGET_POST_LIGHT_FRAMES,
+    post_light_frame_start: int = DEFAULT_TARGET_POST_LIGHT_FRAME_START,
+) -> Tuple[int, int, np.ndarray]:
+    """Resolve the inclusive post-light frame offset range.
+
+    Offsets are relative to each light event end: 0 is the final light-on frame,
+    1 is the first frame after the light turns off, and so on.
+    """
+    start = int(post_light_frame_start)
+    end = int(post_light_frames)
+    if start < 0:
+        raise ValueError(f"post_light_frame_start must be >= 0, got {start}")
+    if end < start:
+        raise ValueError(
+            "post_light_frame_end must be >= post_light_frame_start, "
+            f"got start={start}, end={end}"
+        )
+    offsets = np.arange(start, end + 1, dtype=np.int64)
+    return start, end, offsets
+
+
+def light_event_end_indices(e_t: np.ndarray) -> np.ndarray:
+    """Return the final frame index of each contiguous light-on event."""
+    light_on = np.asarray(e_t, dtype=np.float32).reshape(-1) > 0.5
+    if light_on.shape[0] == 0:
+        return np.asarray([], dtype=np.int64)
+
+    padded = np.concatenate([[False], light_on, [False]])
+    ends = np.flatnonzero(padded[:-1] & ~padded[1:]) - 1
+    return ends.astype(np.int64)
+
+
 def select_target(
     states_t20: np.ndarray,
     mode: str,
@@ -226,14 +269,11 @@ def select_target(
         valid_mask = valid_mask[:t]
         e = e[:t]
 
-        n_after = int(post_light_frames)
-        if n_after < 1:
-            raise ValueError(f"post_light_frames must be >= 1, got {post_light_frames}")
-        light_idx = np.flatnonzero(e > 0.5)
+        _start, _end, offsets = resolve_post_light_frame_offsets(post_light_frames=post_light_frames)
+        light_idx = light_event_end_indices(e)
         if light_idx.shape[0] == 0:
             raise ValueError("mode=post_light_mean found no light-on frames in e_t")
 
-        offsets = np.arange(1, n_after + 1, dtype=np.int64)
         candidate_idx = (light_idx[:, None].astype(np.int64) + offsets[None, :]).reshape(-1)
         candidate_idx = np.unique(candidate_idx[(candidate_idx >= 0) & (candidate_idx < t)])
         candidate_idx = candidate_idx[valid_mask[candidate_idx]]
@@ -267,39 +307,22 @@ def compute_reward_signal(
     horizon: int = DEFAULT_REWARD_HORIZON,
     normalize: bool = False,
     clip: float = 0.0,
+    action_penalty_lambda: float = 0.0,
 ) -> Tuple[np.ndarray, Dict[str, float]]:
     """
     统一的距离改进奖励信号计算。
 
     reward = d(t) - d(t + horizon)
-    即：当前状态到目标的距离减去 horizon 步后状态的距离。
-    距离减少（d_t < d_t3）→ 正奖励 = 状态在靠近目标。
+
+    若 action_penalty_lambda > 0，则对 action=1 的帧减去 lambda，
+    即 r = d(t) - d(t+H) - lambda * a，抑制不必要的打光。
 
     Parameters
     ----------
-    states : np.ndarray, shape (T, state_dim)
-        所有时间步的状态。
-    target : np.ndarray, shape (state_dim,)
-        目标状态向量。
-    action_mask : np.ndarray, optional, shape (T - horizon,)
-        二值掩码 (0/1)。若提供，奖励仅在 action_mask=1 时非零。
-        通常是实际记录的光刺激序列。
-    horizon : int
-        奖励视野，即向前看多少步计算距离改进。默认 DEFAULT_REWARD_HORIZON。
-    normalize : bool
-        若为 True，对奖励做 z-score 归一化（减均值除标准差）。
-        归一化使用 nanmean/nanstd，确保 NaN 不会污染统计量。
-    clip : float
-        若 > 0，对归一化后的奖励做 clip 到 [-clip, clip]。
-
-    Returns
-    -------
-    reward : np.ndarray, shape (T - horizon,)
-        奖励信号（可能含 NaN，表示无效状态对）。
-    stats : dict
-        包含 transitions、reward_mean、reward_std、reward_norm_mean、
-        reward_norm_std、start_index、end_index_exclusive 等统计量。
-        mean/std 使用 nanmean/nanstd 计算，忽略 NaN。
+    ...
+    action_penalty_lambda : float
+        打光惩罚系数。对 action=1 的帧在原始奖励中减去此值。
+        在 normalize 之前施加，单位与原始距离改进量一致。
     """
     states = np.asarray(states, dtype=np.float32)
     target = np.asarray(target, dtype=np.float32).reshape(-1)
@@ -342,6 +365,10 @@ def compute_reward_signal(
             )
         r = r * a
 
+    if action_penalty_lambda > 0 and action_mask is not None:
+        a_slice = a if a.shape[0] == r.shape[0] else a[start:end]
+        r = r - action_penalty_lambda * a_slice
+
     # 使用 nanmean/nanstd，确保 NaN 不污染统计量
     r_mean = float(np.nanmean(r))
     r_std = float(np.nanstd(r) + 1e-8)
@@ -372,6 +399,7 @@ def build_offline_replay(
     reward_on_action_only: bool,
     reward_clip: float,
     replay_size: int,
+    action_penalty_lambda: float = 0.0,
 ) -> Tuple[Replay, Dict[str, float]]:
     """基于离线轨迹构建经验回放，并完成 reward 归一化。"""
     states = states_t20
@@ -388,6 +416,7 @@ def build_offline_replay(
         action_mask=action_mask,
         normalize=True,
         clip=reward_clip if reward_clip > 0 else 0.0,
+        action_penalty_lambda=action_penalty_lambda,
     )
 
     # 重新获取有效的 start/end（compute_reward_signal 中已计算）
@@ -514,7 +543,7 @@ class OnlineFeatureProjector:
         stack_frames: int,
         channel_index: int = 0,
         fill_policy: str = "carry",
-        denoise_enabled: bool = True,
+        denoise_enabled: bool = False,
         denoise_median_kernel: int = 7,
         denoise_savgol_window: int = 11,
         denoise_savgol_polyorder: int = 3,

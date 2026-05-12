@@ -106,6 +106,8 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/win-64/cuda-tools-12.8.2-h57928b3_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/cuda-version-12.8-h5d125a7_3.conda
       - conda: https://conda.anaconda.org/conda-forge/win-64/cuda-visual-tools-12.8.2-h57928b3_0.conda
+      - conda: https://conda.anaconda.org/conda-forge/win-64/cupy-13.4.1-py312h4669ff0_0.conda
+      - conda: https://conda.anaconda.org/conda-forge/win-64/cupy-core-13.4.1-py312hf032bbf_0.conda
       - conda: https://conda.anaconda.org/conda-forge/win-64/cxx-compiler-1.11.0-h1c1089f_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/cycler-0.12.1-pyhcf101f3_2.conda
       - conda: https://conda.anaconda.org/conda-forge/win-64/cytoolz-1.1.0-py312he06e257_2.conda
@@ -122,6 +124,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/noarch/donfig-0.8.1.post1-pyhd8ed1ab_1.conda
       - conda: https://conda.anaconda.org/conda-forge/win-64/double-conversion-3.4.0-hac47afa_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/executing-2.2.1-pyhd8ed1ab_0.conda
+      - conda: https://conda.anaconda.org/conda-forge/win-64/fastrlock-0.8.3-py312ha1a9051_2.conda
       - conda: https://conda.anaconda.org/conda-forge/win-64/ffmpeg-8.0.1-gpl_hb2d76f6_915.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/flexcache-0.3-pyhd8ed1ab_1.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/flexparser-0.4-pyhd8ed1ab_1.conda
@@ -1713,6 +1716,56 @@ packages:
   purls: []
   size: 21280
   timestamp: 1776870013589
+- conda: https://conda.anaconda.org/conda-forge/win-64/cupy-13.4.1-py312h4669ff0_0.conda
+  sha256: c4ba0837ce5bb86798850b053b739b60bcca104c0fd92c8b2a60e5511925029d
+  md5: 0d7893f3520c78532f0d4dc3e5ddc1f7
+  depends:
+  - cuda-cudart-dev_win-64
+  - cuda-nvrtc
+  - cuda-version >=12,<13.0a0
+  - cupy-core 13.4.1 py312hf032bbf_0
+  - libcublas
+  - libcufft
+  - libcurand
+  - libcusolver
+  - libcusparse
+  - python >=3.12,<3.13.0a0
+  - python_abi 3.12.* *_cp312
+  license: MIT
+  license_family: MIT
+  purls: []
+  size: 357779
+  timestamp: 1742854928965
+- conda: https://conda.anaconda.org/conda-forge/win-64/cupy-core-13.4.1-py312hf032bbf_0.conda
+  sha256: cfd3269372e35020e3b32e7b6b6a3973cd094f996202e09562a9fe3c77531e16
+  md5: 2fec1e40d12a739f33af389310dfd8fb
+  depends:
+  - fastrlock >=0.8.3,<0.9.0a0
+  - numpy >=1.22,<3.0.0a0
+  - python >=3.12,<3.13.0a0
+  - python_abi 3.12.* *_cp312
+  - ucrt >=10.0.20348.0
+  - vc >=14.2,<15
+  - vc14_runtime >=14.29.30139
+  constrains:
+  - cuda-nvrtc >=12,<13.0a0
+  - libcufft >=11,<12.0a0
+  - cuda-version >=12,<13.0a0
+  - libcublas >=12,<13.0a0
+  - __cuda >=12.0
+  - optuna ~=3.0
+  - cupy >=13.4.1,<13.5.0a0
+  - libcurand >=10,<11.0a0
+  - libcusparse >=12,<13.0a0
+  - scipy ~=1.7
+  - libcusolver >=11,<12.0a0
+  - cutensor >=2.2.0.0,<3.0a0
+  license: MIT
+  license_family: MIT
+  purls:
+  - pkg:pypi/cupy?source=hash-mapping
+  size: 47481307
+  timestamp: 1742854822875
 - conda: https://conda.anaconda.org/conda-forge/win-64/cxx-compiler-1.11.0-h1c1089f_0.conda
   sha256: c888f4fe9ec117c1c01bfaa4c722ca475ebbb341c92d1718afa088bb0d710619
   md5: 4d94d3c01add44dc9d24359edf447507
@@ -1941,6 +1994,24 @@ packages:
   - pkg:pypi/executing?source=hash-mapping
   size: 30753
   timestamp: 1756729456476
+- conda: https://conda.anaconda.org/conda-forge/win-64/fastrlock-0.8.3-py312ha1a9051_2.conda
+  sha256: bbcc17eb4acf110032fe8092d4e54a6d262b72d504597103e72a958fb248579f
+  md5: b6ff9e7af087d51a24353f16d1a3ed06
+  depends:
+  - python
+  - vc >=14.3,<15
+  - vc14_runtime >=14.44.35208
+  - ucrt >=10.0.20348.0
+  - vc >=14.3,<15
+  - vc14_runtime >=14.44.35208
+  - ucrt >=10.0.20348.0
+  - python_abi 3.12.* *_cp312
+  license: MIT
+  license_family: MIT
+  purls:
+  - pkg:pypi/fastrlock?source=hash-mapping
+  size: 37498
+  timestamp: 1756729168844
 - conda: https://conda.anaconda.org/conda-forge/win-64/ffmpeg-8.0.1-gpl_hb2d76f6_915.conda
   sha256: 6e85469d7b72e45b0a56d7f2d46b76dd8863bb51aad10ff9073be126b0e012eb
   md5: cca5db63914b5686603d5d2fa0aecb01

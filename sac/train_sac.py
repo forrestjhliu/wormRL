@@ -433,6 +433,7 @@ def train_sac_from_arrays(
         reward_on_action_only=cfg.reward_on_action_only,
         reward_clip=cfg.reward_clip,
         replay_size=cfg.replay_size,
+        action_penalty_lambda=cfg.action_penalty_lambda,
     )
     pseudo_eval = build_pseudo_reward_eval(states, target)
     recorded_actions = (e[pseudo_eval["indices"]] > 0.5).astype(np.float32)

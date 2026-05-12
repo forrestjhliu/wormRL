@@ -55,6 +55,7 @@ class OnlineConfig:
 
     # Reward
     reward_clip: float = 5.0
+    action_penalty_lambda: float = 0.5
 
     # Output
     out_dir: str = os.path.join("outputs", "online_rl")
