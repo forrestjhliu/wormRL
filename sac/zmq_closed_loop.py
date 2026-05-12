@@ -408,7 +408,7 @@ def _subscribe_and_infer(
     expected_frames: Optional[int] = None,
     timeout_extra_sec: float = 10,
     verbose: bool = False,
-    labjack_enabled: bool = False,
+    labjack_enabled: bool = True,
 ) -> List[int]:
     """ZMQ SUB 循环: 逐帧接收 → OnlineFeatureProjector → ensemble 投票。
 
@@ -544,9 +544,10 @@ def _run_post_analysis(
 
 if __name__ == "__main__":
     summary = run_online_workflow(
-        h5_path=Path("data/Raw_Data/20260316_immobile_OptoAct_AWCON/w4/data_loader_saved.h5"),
-        out_dir=Path("outputs/closed_loop_test"),
-        mode="dummy",
+        h5_path=Path(r"E:\Ikrma\20260507_WEN1280_OptoAct-AWCON_Immobilized\realtime_results\post_analyze_train_20260507_18-10-25/data_loader_saved.h5"),
+        out_dir=Path(r"E:\Ikrma\20260507_WEN1280_OptoAct-AWCON_Immobilized\realtime_results\post_analyze_train_20260507_18-10-25"),
+        mode="real",
         limit_frames=0,
+        labjack_enabled=True,
     )
     print(f"Done. Eval: {summary.get('evaluation', {})}")
