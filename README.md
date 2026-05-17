@@ -180,7 +180,7 @@ H5-derived fake ZMQ messages -> local PUB/SUB -> OnlineFeatureProjector -> ensem
 - `sac/h5_to_zmq.py`
   Utility for H5-derived fake ZMQ messages and optional publishing. Use it for dummy mode or ZMQ testing, not for normal training.
 
-- `sac/naive_policy_baseline.py`
+- `sac/naive_baseline.py`
   Rule-based comparison baseline. Some paths still use H5-derived fake ZMQ helpers.
 
 ## Important Parameters

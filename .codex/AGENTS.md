@@ -8,7 +8,6 @@ This project has two main workflows:
 
 - `sac/mainline_replay.py`: offline model-parameter testing. It reads H5 directly, trains on an early chronological split, validates on the remaining frames, and writes validation artifacts.
 - `sac/zmq_closed_loop.py`: closed-loop experiment workflow. `real` mode subscribes to external microscope ZMQ for inference; `dummy` mode uses H5-derived fake ZMQ frames for an end-to-end dry run.
-
 Training uses H5-derived `features` and `light` labels from `sac/h5_to_feature.py`. ZMQ is for online inference and dummy communication tests, not the normal training path.
 
 ## Useful Defaults
