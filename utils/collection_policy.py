@@ -19,7 +19,7 @@ except ImportError:
     from send_labjack_protocol import LabJackProtocolSender
 
 
-LIGHT_FREQUENCY_HZ = 0.03
+LIGHT_FREQUENCY_HZ = 1.0/30
 
 PULSE_MS = 1000
 CHANNEL_INDEX = 7

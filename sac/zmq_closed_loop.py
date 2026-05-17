@@ -728,7 +728,7 @@ def _subscribe_and_infer(
     expected_frames: Optional[int] = None,
     timeout_extra_sec: float = 10,
     verbose: bool = False,
-    labjack_enabled: bool = False,
+    labjack_enabled: bool = True,
     inference_guard_enabled: bool = DEFAULT_TRAIN_CONFIG.inference_guard_enabled,
     inference_duty_window_frames: int = DEFAULT_TRAIN_CONFIG.inference_duty_window_frames,
     inference_max_duty_cycle: float = DEFAULT_TRAIN_CONFIG.inference_max_duty_cycle,

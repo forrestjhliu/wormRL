@@ -66,7 +66,7 @@ class TrainConfig:
     reward_clip: float = 5.0
     action_penalty_lambda: float = 6
 
-    ensemble_n: int = 2
+    ensemble_n: int = 20
     eval_every: int = 500
 
     early_stop: bool = True
