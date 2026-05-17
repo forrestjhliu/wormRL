@@ -28,6 +28,12 @@ try:
         make_train_config,
     )
     from .train_sac import resolve_device, train_sac_from_arrays
+    from .naive_baseline import (
+        decide_action_for_value,
+        extract_online_neuron_value,
+        run_naive_online_inference,
+        select_naive_policy_parameters,
+    )
 except ImportError:
     from config import DEFAULT_TRAIN_CONFIG, RAW_SIGNAL_FIELD
     from data_utils import OnlineFeatureProjector
@@ -40,6 +46,12 @@ except ImportError:
         make_train_config,
     )
     from train_sac import resolve_device, train_sac_from_arrays
+    from naive_baseline import (
+        decide_action_for_value,
+        extract_online_neuron_value,
+        run_naive_online_inference,
+        select_naive_policy_parameters,
+    )
 
 # ---- utils imports ----
 try:
@@ -63,6 +75,7 @@ def run_online_workflow(
     out_dir: Path,
     *,
     mode: str = "dummy",
+    controller: str = "sac",
     zmq_host: str = "127.0.0.1",
     zmq_port: int = 33091,
     # data / split
@@ -109,6 +122,15 @@ def run_online_workflow(
     # real mode
     max_frames: int = 0,
     labjack_enabled: bool = False,
+    # naive baseline controller
+    naive_duration_sec: float = 300.0,
+    naive_neuron_index: Optional[int] = None,
+    naive_neuron_id: Optional[int] = None,
+    naive_target_value: Optional[float] = None,
+    naive_target_last_k: int = 50,
+    naive_deadband: Optional[float] = None,
+    naive_deadband_scale: float = 0.1,
+    naive_cooldown_steps: int = 0,
     # post-analysis
     analyze_h5: Optional[str] = None,
     analyze_rl_start_frame: Optional[float] = None,
@@ -119,6 +141,7 @@ def run_online_workflow(
         h5_path: 训练用 H5 文件
         out_dir: 输出目录 (checkpoints, PCA, 结果)
         mode: "dummy" — 自发布+订阅+评估 | "real" — 订阅外部 ZMQ
+        controller: "sac" — 使用 SAC 控制器 | "naive" — 使用简单阈值控制器
         zmq_host / zmq_port: ZMQ PUB 地址
         split_ratio: dummy 模式训练占比 (default 0.70)
         limit_frames: 限制 H5 总帧数 (0=全部)
@@ -131,12 +154,58 @@ def run_online_workflow(
     """
     if mode not in ("dummy", "real"):
         raise ValueError(f"mode must be 'dummy' or 'real', got {mode!r}")
+    if controller not in ("sac", "naive"):
+        raise ValueError(f"controller must be 'sac' or 'naive', got {controller!r}")
 
     t0 = time.time()
     device = resolve_device(device)
     h5_path = resolve_input_path(h5_path, "h5")
     out_dir = resolve_output_path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    if controller == "naive" and mode == "real":
+        print("[online] Running naive baseline controller; SAC training is skipped.")
+        result = run_naive_online_inference(
+            h5_path=str(h5_path),
+            signal_source=signal_source,
+            out_dir=str(out_dir),
+            zmq_host=zmq_host,
+            zmq_port=int(zmq_port),
+            channel_index=int(channel_index),
+            duration_sec=float(naive_duration_sec),
+            labjack_enabled=bool(labjack_enabled),
+            signal_field=RAW_SIGNAL_FIELD,
+            output_channel_sources="red,green,ratio",
+            fill_missing="nan",
+            limit_frames=int(limit_frames),
+            denoise_enabled=bool(denoise_enabled),
+            denoise_median_kernel=int(denoise_median_kernel),
+            denoise_savgol_window=int(denoise_savgol_window),
+            denoise_savgol_polyorder=int(denoise_savgol_polyorder),
+            neuron_index=naive_neuron_index,
+            neuron_id=naive_neuron_id,
+            target_value_arg=naive_target_value,
+            target_last_k=int(naive_target_last_k),
+            deadband_arg=naive_deadband,
+            deadband_scale=float(naive_deadband_scale),
+            cooldown_steps=int(naive_cooldown_steps),
+        )
+        result["controller"] = "naive"
+        result["mode"] = mode
+        result["out_dir"] = str(out_dir)
+        result["timeline"] = {
+            "t_workflow_start_utc": float(t0),
+            "t_workflow_end_utc": float(time.time()),
+            "naive_t_start_utc": result.get("online", {}).get("t_start_utc"),
+            "naive_t_end_utc": result.get("online", {}).get("t_end_utc"),
+            "naive_elapsed_sec": result.get("online", {}).get("elapsed_sec"),
+        }
+        result_path = out_dir / "online_naive_result.json"
+        ensure_parent(result_path)
+        with result_path.open("w", encoding="utf-8") as writer:
+            json.dump(result, writer, ensure_ascii=False, indent=2)
+        print(f"[online] Naive baseline result saved to {result_path}")
+        return result
 
     # ---- 1. Load direct H5 features for training ----
     print(f"[online] Loading H5 training features: {h5_path}")
@@ -200,6 +269,63 @@ def run_online_workflow(
         )
 
     # ---- 3. 训练 SAC ----
+    # Naive dummy uses the H5 training split to pick policy parameters,
+    # then tests on the held-out H5-generated ZMQ stream.
+    if controller == "naive":
+        policy = select_naive_policy_parameters(
+            train_features,
+            train_light,
+            neuron_ids,
+            neuron_index=naive_neuron_index,
+            neuron_id=naive_neuron_id,
+            target_value_arg=naive_target_value,
+            target_last_k=int(naive_target_last_k),
+            deadband_arg=naive_deadband,
+            deadband_scale=float(naive_deadband_scale),
+        )
+        result = _run_dummy_inference(
+            out_dir=out_dir,
+            test_messages=test_messages,
+            test_light=test_light,
+            agents=[],
+            projector=None,
+            action_threshold=action_threshold,
+            action_fn=_make_naive_action_fn(
+                policy=policy,
+                channel_index=int(channel_index),
+                cooldown_steps=int(naive_cooldown_steps),
+            ),
+            zmq_host=zmq_host,
+            zmq_port=zmq_port,
+            labjack_enabled=labjack_enabled,
+            inference_guard_enabled=inference_guard_enabled,
+            inference_duty_window_frames=inference_duty_window_frames,
+            inference_max_duty_cycle=inference_max_duty_cycle,
+            result_filename=None,
+            subscriber_start_delay=0.2,
+        )
+        result["policy"] = policy
+        result["controller"] = "naive"
+        result["mode"] = mode
+        result["out_dir"] = str(out_dir)
+        result["training_data"] = frame_data.meta
+        result["train_frames"] = int(len(train_features))
+        result["test_frames"] = int(len(test_light))
+        result["timeline"] = {
+            "t_workflow_start_utc": float(t0),
+            "t_workflow_end_utc": float(time.time()),
+            "naive_t_start_utc": result.get("t_start_utc"),
+            "naive_t_end_utc": result.get("t_end_utc"),
+            "naive_elapsed_sec": result.get("elapsed_sec"),
+        }
+        result_path = out_dir / "online_naive_dummy_result.json"
+        ensure_parent(result_path)
+        with result_path.open("w", encoding="utf-8") as writer:
+            json.dump(result, writer, ensure_ascii=False, indent=2)
+        print(f"[online] Naive dummy result saved to {result_path}")
+        return result
+
+    # SAC controller trains an ensemble before entering dummy/real inference.
     cfg = make_train_config(
         h5_path=h5_path,
         signal_source=signal_source,
@@ -287,6 +413,7 @@ def run_online_workflow(
             inference_max_duty_cycle=inference_max_duty_cycle,
         )
 
+    result["controller"] = controller
     result["mode"] = mode
     result["out_dir"] = str(out_dir)
     result["training_data"] = frame_data.meta
@@ -384,23 +511,60 @@ class InferenceActionGuard:
         }
 
 
+def _make_naive_action_fn(
+    policy: Dict[str, Any],
+    channel_index: int,
+    cooldown_steps: int,
+):
+    selected_id = int(policy["selected_neuron_id"])
+    selected_effect = policy["selected_effect"]
+    target_value = float(policy["target_value"])
+    deadband = float(policy["deadband"])
+    light_effect_direction = int(selected_effect["light_effect_direction"])
+    cooldown = 0
+
+    def action_fn(msg: dict) -> Tuple[int, float, Dict[str, Any]]:
+        nonlocal cooldown
+        value = extract_online_neuron_value(msg, selected_id, int(channel_index))
+        raw_action = decide_action_for_value(
+            value=value,
+            target_value=target_value,
+            light_effect_direction=light_effect_direction,
+            deadband=deadband,
+        )
+        if cooldown > 0:
+            raw_action = 0
+            cooldown -= 1
+        elif raw_action == 1 and int(cooldown_steps) > 0:
+            cooldown = int(cooldown_steps)
+        return int(raw_action), float(raw_action), {
+            "coverage_ratio": float(np.isfinite(value)),
+            "selected_value": float(value),
+        }
+
+    return action_fn
+
+
 def _run_dummy_inference(
     out_dir: Path,
     test_messages: List[dict],
     test_light: np.ndarray,
     agents: List[Any],
-    projector: OnlineFeatureProjector,
+    projector: Optional[OnlineFeatureProjector],
     action_threshold: float,
     zmq_host: str,
     zmq_port: int,
+    action_fn: Optional[Any] = None,
     labjack_enabled: bool = False,
     inference_guard_enabled: bool = DEFAULT_TRAIN_CONFIG.inference_guard_enabled,
     inference_duty_window_frames: int = DEFAULT_TRAIN_CONFIG.inference_duty_window_frames,
     inference_max_duty_cycle: float = DEFAULT_TRAIN_CONFIG.inference_max_duty_cycle,
+    result_filename: Optional[str] = "online_dummy_result.json",
+    subscriber_start_delay: float = 1.5,
 ) -> Dict[str, Any]:
     """Dummy 模式: 将测试集发布到 ZMQ, 同时订阅推理, 对比 ground truth。
 
-    test_messages 由调用方预先从同一批 ZMQ 消息中切分好,
+    test_messages 由调用方预先从同一批 h5 file中切分好,
     保证训练和推理使用完全一致的数据源。
     """
     print(f"[dummy] Test messages to publish: {len(test_messages)}")
@@ -413,7 +577,7 @@ def _run_dummy_inference(
         name="zmq-publisher",
     )
     publisher_proc.start()
-    time.sleep(1.5)  # 等待 publisher 绑定 + subscriber 连接
+    time.sleep(float(subscriber_start_delay))
 
     # ---- 订阅推理 ----
     print(f"[dummy] Starting ZMQ subscriber...")
@@ -422,6 +586,7 @@ def _run_dummy_inference(
     predictions, guard_stats = _subscribe_and_infer(
         agents=agents, projector=projector,
         action_threshold=action_threshold,
+        action_fn=action_fn,
         zmq_host=zmq_host, zmq_port=zmq_port,
         expected_frames=len(test_messages),
         timeout_extra_sec=10,
@@ -469,11 +634,12 @@ def _run_dummy_inference(
         "evaluation": metrics,
         "inference_guard": guard_stats,
     }
-    result_path = out_dir / "online_dummy_result.json"
-    ensure_parent(result_path)
-    with result_path.open("w", encoding="utf-8") as f:
-        json.dump(result, f, ensure_ascii=False, indent=2)
-    print(f"[dummy] Result saved to {result_path}")
+    if result_filename is not None:
+        result_path = out_dir / result_filename
+        ensure_parent(result_path)
+        with result_path.open("w", encoding="utf-8") as f:
+            json.dump(result, f, ensure_ascii=False, indent=2)
+        print(f"[dummy] Result saved to {result_path}")
     return result
 
 
@@ -554,10 +720,11 @@ def _publish_zmq_process(messages: List[dict], host: str, port: int) -> None:
 
 def _subscribe_and_infer(
     agents: List[Any],
-    projector: OnlineFeatureProjector,
+    projector: Optional[OnlineFeatureProjector],
     action_threshold: float,
     zmq_host: str,
     zmq_port: int,
+    action_fn: Optional[Any] = None,
     expected_frames: Optional[int] = None,
     timeout_extra_sec: float = 10,
     verbose: bool = False,
@@ -629,14 +796,21 @@ def _subscribe_and_infer(
                 continue
 
             frame_count += 1
-            state, stats = projector.frame_to_state(msg)
+            state = None
+            if action_fn is None:
+                if projector is None:
+                    raise ValueError("projector is required when action_fn is not provided.")
+                state, stats = projector.frame_to_state(msg)
 
-            if state is None:
-                raw_action = -1
-                p_action1 = 0.0
+                if state is None:
+                    raw_action = -1
+                    p_action1 = 0.0
+                else:
+                    state_ready_count += 1
+                    raw_action, p_action1 = ensemble_action(agents, state, threshold=float(action_threshold))
             else:
                 state_ready_count += 1
-                raw_action, p_action1 = ensemble_action(agents, state, threshold=float(action_threshold))
+                raw_action, p_action1, stats = action_fn(msg)
 
             action, block_reason = action_guard.filter(raw_action, frame_count)
 
@@ -651,7 +825,7 @@ def _subscribe_and_infer(
                 ])
                 print(f"[subscriber] frame={frame_count:5d}  >>> LIGHT ON (channel 7, 1000ms) <<<")
 
-            if verbose and state is not None:
+            if verbose and (state is not None or action_fn is not None):
                 guard_suffix = f"  blocked={block_reason}" if block_reason else ""
                 print(f"[subscriber] frame={frame_count:5d}  "
                     f"p(light)={p_action1:.4f}  raw_action={raw_action}  "
@@ -732,8 +906,9 @@ def _run_post_analysis(
 if __name__ == "__main__":
     summary = run_online_workflow(
         h5_path=Path(DEFAULT_TRAIN_CONFIG.h5_path),
-        out_dir=Path("outputs/dummy_test"),
+        out_dir=Path("outputs/closed_loop_dummy_test"),
         mode="dummy",
+        controller="sac",
         zmq_host="127.0.0.1",
         zmq_port=33091,
         signal_source=DEFAULT_TRAIN_CONFIG.signal_source,

@@ -3,6 +3,7 @@ import json
 import os
 import time
 import warnings
+from collections import deque
 from pathlib import Path
 from typing import Any, Optional
 
@@ -10,12 +11,26 @@ import numpy as np
 import zmq
 
 try:
-    from .config import RAW_SIGNAL_FIELD, SIGNAL_FIELD_CHOICES, SIGNAL_SOURCE_CHOICES, TARGET_MODE_CHOICES, TrainConfig
-    from .data_utils import compute_reward_signal
+    from .config import (
+        DEFAULT_TRAIN_CONFIG,
+        RAW_SIGNAL_FIELD,
+        SIGNAL_FIELD_CHOICES,
+        SIGNAL_SOURCE_CHOICES,
+        TARGET_MODE_CHOICES,
+        TrainConfig,
+    )
+    from .data_utils import compute_reward_signal, light_event_end_indices, resolve_post_light_frame_offsets
     from .h5_to_feature import generate_messages_from_h5, load_light_labels_for_frame_times, messages_to_feature_matrix
 except ImportError:
-    from config import RAW_SIGNAL_FIELD, SIGNAL_FIELD_CHOICES, SIGNAL_SOURCE_CHOICES, TARGET_MODE_CHOICES, TrainConfig
-    from data_utils import compute_reward_signal
+    from config import (
+        DEFAULT_TRAIN_CONFIG,
+        RAW_SIGNAL_FIELD,
+        SIGNAL_FIELD_CHOICES,
+        SIGNAL_SOURCE_CHOICES,
+        TARGET_MODE_CHOICES,
+        TrainConfig,
+    )
+    from data_utils import compute_reward_signal, light_event_end_indices, resolve_post_light_frame_offsets
     from h5_to_feature import generate_messages_from_h5, load_light_labels_for_frame_times, messages_to_feature_matrix
 
 try:
@@ -148,8 +163,8 @@ def decide_actions(
 ) -> np.ndarray:
     """
     Naive policy:
-    - If light tends to increase this neuron: light on when value < target - deadband.
-    - If light tends to decrease this neuron: light on when value > target + deadband.
+    - Light on when value < target - deadband.
+    - Light off when value is inside/above the target band.
     - Optional cooldown suppresses dense consecutive lights.
     """
     actions = np.zeros(neuron_trace.shape[0], dtype=np.int64)
@@ -181,22 +196,116 @@ def decide_action_for_value(
     deadband: float,
 ) -> int:
     """Return one naive light action for one scalar neuron value."""
+    _ = light_effect_direction
     if not np.isfinite(value):
         return 0
 
     err = float(target_value) - float(value)
     if abs(err) <= float(deadband):
         return 0
-
-    if int(light_effect_direction) >= 0:
-        return int(1 if err > 0 else 0)
-    return int(1 if err < 0 else 0)
+    return int(1 if err > 0 else 0)
 
 
 def finite_mean(x: np.ndarray) -> float:
     arr = np.asarray(x, dtype=np.float32).reshape(-1)
     arr = arr[np.isfinite(arr)]
     return float(arr.mean()) if arr.size > 0 else float("nan")
+
+
+def estimate_post_light_mean_target(
+    trace: np.ndarray,
+    e: np.ndarray,
+    *,
+    post_light_frames: int = DEFAULT_TRAIN_CONFIG.target_post_light_frames,
+) -> dict[str, Any]:
+    """Scalar version of the SAC post_light_mean target for one selected neuron."""
+    x = np.asarray(trace, dtype=np.float32).reshape(-1)
+    e_bin = (np.asarray(e, dtype=np.float32).reshape(-1) > 0.5).astype(np.int64)
+    t = min(int(x.shape[0]), int(e_bin.shape[0]))
+    if t <= 0:
+        raise ValueError("empty trace/e for post_light_mean target")
+    x = x[:t]
+    e_bin = e_bin[:t]
+
+    offset_start, offset_end, offsets = resolve_post_light_frame_offsets(
+        post_light_frames=int(post_light_frames),
+    )
+    light_idx = light_event_end_indices(e_bin)
+    if light_idx.shape[0] == 0:
+        raise ValueError("post_light_mean target found no light-on events")
+
+    candidate_idx = (light_idx[:, None].astype(np.int64) + offsets[None, :]).reshape(-1)
+    candidate_idx = np.unique(candidate_idx[(candidate_idx >= 0) & (candidate_idx < t)])
+    values = x[candidate_idx]
+    values = values[np.isfinite(values)]
+    if values.size == 0:
+        raise ValueError("post_light_mean target found no finite post-light values")
+
+    return {
+        "target_value": float(values.mean()),
+        "target_mode": "post_light_mean",
+        "post_light_frame_start": int(offset_start),
+        "post_light_frame_end": int(offset_end),
+        "light_event_count": int(light_idx.shape[0]),
+        "target_sample_count": int(values.shape[0]),
+    }
+
+
+class InferenceActionGuard:
+    """Same hard inference-time light safety limits used by zmq_closed_loop."""
+
+    def __init__(
+        self,
+        *,
+        enabled: bool,
+        duty_window_frames: int,
+        max_duty_cycle: float,
+    ) -> None:
+        self.enabled = bool(enabled)
+        self.duty_window_frames = max(int(duty_window_frames), 0)
+        self.max_duty_cycle = float(max_duty_cycle)
+        self.history = deque(maxlen=self.duty_window_frames or None)
+        self.blocked_by_reason = {
+            "duty_cap": 0,
+        }
+
+    def filter(self, raw_action: int, frame_index: int) -> tuple[int, Optional[str]]:
+        final_action = int(raw_action)
+        reason: Optional[str] = None
+
+        if self.enabled and raw_action == 1:
+            if self._would_exceed_duty_cap():
+                final_action = 0
+                reason = "duty_cap"
+
+        if reason is not None:
+            self.blocked_by_reason[reason] += 1
+
+        self._record(final_action, frame_index)
+        return final_action, reason
+
+    def _would_exceed_duty_cap(self) -> bool:
+        if self.duty_window_frames <= 0 or self.max_duty_cycle < 0:
+            return False
+        existing_on = int(sum(self.history))
+        if len(self.history) == self.duty_window_frames and self.history:
+            existing_on -= int(self.history[0])
+        projected_on = existing_on + 1
+        return (projected_on / float(self.duty_window_frames)) > self.max_duty_cycle
+
+    def _record(self, final_action: int, frame_index: int) -> None:
+        is_on = int(final_action == 1)
+        if self.duty_window_frames > 0:
+            self.history.append(is_on)
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "duty_window_frames": self.duty_window_frames,
+            "max_duty_cycle": self.max_duty_cycle,
+            "blocked_by_reason": dict(self.blocked_by_reason),
+            "blocked_total": int(sum(self.blocked_by_reason.values())),
+        }
 
 
 def load_training_data_like_sac(
@@ -272,6 +381,8 @@ def select_naive_policy_parameters(
     deadband_arg: Optional[float],
     deadband_scale: float,
 ) -> dict[str, Any]:
+    # target_last_k is kept for existing callers; default target now matches SAC post_light_mean.
+    _ = target_last_k
     responsive = find_most_light_responsive_neuron(ratio, e)
 
     if neuron_id is not None:
@@ -294,11 +405,18 @@ def select_naive_policy_parameters(
         raise ValueError(f"Selected neuron index {selected_idx} has no finite values.")
 
     if target_value_arg is None:
-        finite_idx = np.flatnonzero(np.isfinite(selected_trace))
-        k = max(1, min(int(target_last_k), finite_idx.shape[0]))
-        target_value = finite_mean(selected_trace[finite_idx[-k:]])
+        target_info = estimate_post_light_mean_target(
+            selected_trace,
+            e,
+            post_light_frames=DEFAULT_TRAIN_CONFIG.target_post_light_frames,
+        )
+        target_value = float(target_info["target_value"])
     else:
         target_value = float(target_value_arg)
+        target_info = {
+            "target_value": float(target_value),
+            "target_mode": "manual",
+        }
 
     if deadband_arg is None:
         trace_std = float(np.nanstd(selected_trace))
@@ -314,6 +432,7 @@ def select_naive_policy_parameters(
         "selected_idx": int(selected_idx),
         "selected_neuron_id": int(np.asarray(neuron_ids, dtype=np.int64)[selected_idx]),
         "target_value": float(target_value),
+        "target": target_info,
         "deadband": float(deadband),
     }
 
@@ -552,6 +671,9 @@ def run_naive_online_inference(
     deadband_arg: Optional[float] = None,
     deadband_scale: float = 0.1,
     cooldown_steps: int = 0,
+    inference_guard_enabled: bool = DEFAULT_TRAIN_CONFIG.inference_guard_enabled,
+    inference_duty_window_frames: int = DEFAULT_TRAIN_CONFIG.inference_duty_window_frames,
+    inference_max_duty_cycle: float = DEFAULT_TRAIN_CONFIG.inference_max_duty_cycle,
 ) -> dict[str, Any]:
     """Load data, select most light-responsive neuron, run ZMQ real-time inference.
 
@@ -622,13 +744,20 @@ def run_naive_online_inference(
     # ---- 4. Inference loop ----
     frames = 0
     matched_frames = 0
+    raw_action1_count = 0
     action1_count = 0
     cooldown = 0
+    action_guard = InferenceActionGuard(
+        enabled=bool(inference_guard_enabled),
+        duty_window_frames=int(inference_duty_window_frames),
+        max_duty_cycle=float(inference_max_duty_cycle),
+    )
+    run_until_interrupted = float(duration_sec) <= 0.0
     t_start_mono = time.monotonic()
     t_start_utc = time.time()
 
     try:
-        while (time.monotonic() - t_start_mono) < float(duration_sec):
+        while run_until_interrupted or (time.monotonic() - t_start_mono) < float(duration_sec):
             try:
                 msg = sock.recv_pyobj()
             except zmq.Again:
@@ -657,20 +786,25 @@ def run_naive_online_inference(
                 if action == 1 and int(cooldown_steps) > 0:
                     cooldown = int(cooldown_steps)
 
-            if action == 1 and labjack_sender is not None:
-                labjack_sender.send_operations([
-                    labjack_sender.make_operation(1000, [0, 0, 0, 0, 0, 0, 0, 1]),
-                    labjack_sender.make_operation(0, [0, 0, 0, 0, 0, 0, 0, 0]),
-                ])
+            raw_action1_count += int(action == 1)
+            action, block_reason = action_guard.filter(action, frames)
+
+            if action == 1:
                 action1_count += 1
-                print(
-                    f"[naive-online] frame={frames:5d} value={value:.6f} "
-                    ">>> LIGHT ON (channel 7, 1000ms) <<<"
-                )
+                if labjack_sender is not None:
+                    labjack_sender.send_operations([
+                        labjack_sender.make_operation(1000, [0, 0, 0, 0, 0, 0, 0, 1]),
+                        labjack_sender.make_operation(0, [0, 0, 0, 0, 0, 0, 0, 0]),
+                    ])
+                    print(
+                        f"[naive-online] frame={frames:5d} value={value:.6f} "
+                        ">>> LIGHT ON (channel 7, 1000ms) <<<"
+                    )
             elif frames % 100 == 0:
+                guard_suffix = f", blocked={block_reason}" if block_reason else ""
                 print(
                     f"[naive-online] frames={frames}, matched={matched_frames}, "
-                    f"action1_ratio={action1_count / max(1, frames):.3f}"
+                    f"action1_ratio={action1_count / max(1, frames):.3f}{guard_suffix}"
                 )
     except KeyboardInterrupt:
         print("[naive-online] interrupted")
@@ -687,6 +821,15 @@ def run_naive_online_inference(
         print("[naive-online] cleanup complete")
 
     t_end_utc = time.time()
+    guard_stats = action_guard.summary()
+    guard_stats.update(
+        {
+            "raw_action1_count": int(raw_action1_count),
+            "final_action1_count": int(action1_count),
+            "raw_action1_ratio": float(raw_action1_count / max(1, frames)),
+            "final_action1_ratio": float(action1_count / max(1, frames)),
+        }
+    )
     online_result = {
         "mode": "online",
         "interrupted": bool(interrupted),
@@ -695,8 +838,10 @@ def run_naive_online_inference(
         "elapsed_sec": float(time.monotonic() - t_start_mono),
         "frames": int(frames),
         "matched_frames": int(matched_frames),
+        "raw_action1_count": int(raw_action1_count),
         "action1_count": int(action1_count),
         "action1_ratio": float(action1_count / max(1, frames)),
+        "inference_guard": guard_stats,
     }
     summary = {
         "h5_path": h5_path,
@@ -714,8 +859,6 @@ def run_naive_online_inference(
     print(f"[naive-online] saved summary: {out_path}")
     print(f"[naive-online] selected neuron ID: {selected_id}, "
           f"action1_count={action1_count}, frames={frames}")
-    if interrupted:
-        raise KeyboardInterrupt
     return summary
 
 
@@ -755,9 +898,9 @@ def parse_args() -> argparse.Namespace:
         "--target_value",
         type=float,
         default=None,
-        help="Target value for selected neuron. If omitted, uses mean of last --target_last_k steps.",
+        help="Target value for selected neuron. If omitted, uses SAC-style post_light_mean.",
     )
-    ap.add_argument("--target_last_k", type=int, default=50, help="Window size for auto target value.")
+    ap.add_argument("--target_last_k", type=int, default=50, help="Legacy compatibility; ignored by post_light_mean.")
 
     ap.add_argument(
         "--deadband",
@@ -767,13 +910,25 @@ def parse_args() -> argparse.Namespace:
     )
     ap.add_argument("--deadband_scale", type=float, default=0.1, help="Scale for auto deadband.")
     ap.add_argument("--cooldown_steps", type=int, default=0, help="Suppress immediate repeated lights.")
+    ap.add_argument(
+        "--inference_guard_enabled",
+        action=argparse.BooleanOptionalAction,
+        default=defaults.inference_guard_enabled,
+    )
+    ap.add_argument("--inference_duty_window_frames", type=int, default=defaults.inference_duty_window_frames)
+    ap.add_argument("--inference_max_duty_cycle", type=float, default=defaults.inference_max_duty_cycle)
 
     # ZMQ / LabJack
     ap.add_argument("--zmq_host", type=str, default="127.0.0.1", help="ZMQ PUB host.")
     ap.add_argument("--zmq_port", type=int, default=33091, help="ZMQ PUB port.")
-    ap.add_argument("--labjack_enabled", action=argparse.BooleanOptionalAction, default=True,
+    ap.add_argument("--labjack_enabled", action=argparse.BooleanOptionalAction, default=False,
                     help="Enable LabJack light stimulation.")
-    ap.add_argument("--duration_sec", type=float, default=300.0, help="Inference duration in seconds.")
+    ap.add_argument(
+        "--duration_sec",
+        type=float,
+        default=300.0,
+        help="Inference duration in seconds. Use <=0 to run until Ctrl+C.",
+    )
     return ap.parse_args()
 
 
@@ -803,6 +958,9 @@ def main() -> None:
         deadband_arg=args.deadband,
         deadband_scale=float(args.deadband_scale),
         cooldown_steps=int(args.cooldown_steps),
+        inference_guard_enabled=bool(args.inference_guard_enabled),
+        inference_duty_window_frames=int(args.inference_duty_window_frames),
+        inference_max_duty_cycle=float(args.inference_max_duty_cycle),
     )
 
 

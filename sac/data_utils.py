@@ -622,8 +622,8 @@ class OnlineFeatureProjector:
         return denoised  # [n, F], n≥3
 
     def frame_to_state(self, message: dict) -> Tuple[Optional[np.ndarray], Dict[str, float]]:
-        fluorescence = np.asarray(message.get("fluorescence"))
-        online_ids = np.asarray(message.get("neuron_pred_ids")).reshape(-1)
+        fluorescence = np.asarray(message.get("fluorescence"), dtype=np.float32)
+        online_ids = np.asarray(message.get("neuron_pred_ids", []), dtype=np.float64).reshape(-1)
         if fluorescence.ndim < 2:
             raise ValueError(f"unexpected fluorescence shape: {fluorescence.shape}")
         if self.channel_index < 0 or self.channel_index >= fluorescence.shape[1]:
@@ -640,7 +640,10 @@ class OnlineFeatureProjector:
         feature = np.full((self.feature_dim,), np.nan, dtype=np.float32)
         matched = 0
         for row_idx in range(online_ids.shape[0]):
-            neuron_id = int(online_ids[row_idx])
+            raw_id = online_ids[row_idx]
+            if not (np.isfinite(raw_id) and np.isclose(raw_id, round(raw_id)) and raw_id >= 0):
+                continue
+            neuron_id = int(round(float(raw_id)))
             col_idx = self.id_to_col.get(neuron_id, None)
             if col_idx is None:
                 continue
