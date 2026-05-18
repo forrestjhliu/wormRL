@@ -38,7 +38,7 @@ class TrainConfig:
     Edit defaults here to try different training hyperparameters.
     """
 
-    h5_path: str = r"data\Raw_Data\20260316_immobile_OptoAct_AWCON\w4\data_loader_saved.h5"
+    h5_path: str = r"E:\Ikrma\20260518_closedloop_wormRL\realtime_results\post_analyze_20260518_17-07-35\data_loader_saved.h5"
     signal_source: str = DEFAULT_SIGNAL_SOURCE
     out_dir: str = os.path.join("outputs", "runs_discrete_sac")
     device: str = "auto"
@@ -64,7 +64,7 @@ class TrainConfig:
 
     reward_on_action_only: bool = True
     reward_clip: float = 5.0
-    action_penalty_lambda: float = 6
+    action_penalty_lambda: float = 4
 
     ensemble_n: int = 20
     eval_every: int = 500
@@ -88,8 +88,8 @@ class TrainConfig:
     denoise_savgol_polyorder: int = 3
 
     inference_guard_enabled: bool = True
-    inference_duty_window_frames: int = 10
-    inference_max_duty_cycle: float = 0.5
+    inference_duty_window_frames: int = 60
+    inference_max_duty_cycle: float = 0.167
 
 
 DEFAULT_TRAIN_CONFIG = TrainConfig()
