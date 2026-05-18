@@ -46,8 +46,8 @@ _RL_INFERENCE_START_TIME = 2009.0
 _SIGNAL_FIELD = "smoothed_signals"
 _REWARD_HORIZON = 3
 _DIST_ROLLING_WINDOW = 25
-_EVENT_BEFORE_FRAMES = 3
-_EVENT_AFTER_FRAMES = 5
+_EVENT_BEFORE_FRAMES = int(_train_cfg.analysis_event_before_frames)
+_EVENT_AFTER_FRAMES = int(_train_cfg.analysis_event_after_frames)
 _LAG_SWEEP_MAX_FRAMES = 60
 _LIGHT_END_PC_WINDOW = 30
 
@@ -585,6 +585,71 @@ def build_light_end_pc_windows(
     }
 
 
+def build_target_aligned_pc_waterfall(
+    times: np.ndarray,
+    pc_scores: np.ndarray,
+    intervals: np.ndarray,
+    target_current: np.ndarray,
+    train_cutoff_frame: float,
+    rl_start_frame: float,
+    window: int = _LIGHT_END_PC_WINDOW,
+) -> dict[str, Any]:
+    """Build event-aligned scalar PC scores where positive means moving toward target.
+
+    For each light event, the light-end PC state is used as that event's baseline.
+    The target direction is event_baseline -> post_light_mean target. Each relative
+    frame is projected onto that unit direction, so 0 is the light-end frame and
+    positive values are movement toward the target state.
+    """
+    values = np.asarray(pc_scores, dtype=np.float32)
+    target = np.asarray(target_current, dtype=np.float32).reshape(-1)
+    n_pc = min(values.shape[1], target.shape[0])
+    rel = np.arange(-int(window), int(window) + 1, dtype=np.int64)
+
+    event_indices: list[int] = []
+    event_start_times: list[float] = []
+    event_end_times: list[float] = []
+    phases: list[str] = []
+    scores: list[np.ndarray] = []
+
+    for event_idx, (start, end) in enumerate(np.asarray(intervals, dtype=np.float32)):
+        end_idx = int(np.searchsorted(times, float(end), side="right") - 1)
+        idx = end_idx + rel
+        if end_idx < 0 or idx[0] < 0 or idx[-1] >= values.shape[0]:
+            continue
+
+        baseline = values[end_idx, :n_pc].astype(np.float32)
+        direction = target[:n_pc] - baseline
+        norm = float(np.linalg.norm(direction))
+        if not np.isfinite(norm) or norm <= 1e-6:
+            aligned = np.full(rel.shape, np.nan, dtype=np.float32)
+        else:
+            unit = (direction / norm).astype(np.float32)
+            aligned = ((values[idx, :n_pc] - baseline.reshape(1, -1)) @ unit).astype(np.float32)
+
+        event_indices.append(int(event_idx))
+        event_start_times.append(float(start))
+        event_end_times.append(float(times[end_idx]))
+        phases.append(phase_for_time(float(start), train_cutoff_frame, rl_start_frame))
+        scores.append(aligned)
+
+    if scores:
+        score_arr = np.stack(scores, axis=0).astype(np.float32)
+    else:
+        score_arr = np.empty((0, rel.shape[0]), dtype=np.float32)
+
+    return {
+        "relative_frames": rel.astype(int),
+        "event_indices": event_indices,
+        "event_start_times": event_start_times,
+        "event_end_times": event_end_times,
+        "phases": phases,
+        "scores": score_arr,
+        "event_count": int(score_arr.shape[0]),
+        "definition": "dot(PC_t - PC_light_end, unit(PC_target - PC_light_end)); positive means toward target",
+    }
+
+
 def hex_to_rgba(hex_color: str, alpha: float) -> str:
     value = hex_color.lstrip("#")
     r = int(value[0:2], 16)
@@ -924,14 +989,16 @@ def build_html(
     lag_data: dict[str, Any],
     metrics: dict[str, Any],
     light_end_pc: dict[str, Any],
+    target_aligned_pc: dict[str, Any],
 ) -> None:
-    row_heights = [0.16, 0.13, 0.095, 0.095, 0.12, 0.10, 0.09, 0.09, 0.12]
+    row_heights = [0.14, 0.12, 0.085, 0.085, 0.105, 0.09, 0.08, 0.08, 0.105, 0.12]
     fig = make_subplots(
-        rows=9,
+        rows=10,
         cols=1,
         specs=[
             [{"type": "xy"}],
             [{"type": "scene"}],
+            [{"type": "xy"}],
             [{"type": "xy"}],
             [{"type": "xy"}],
             [{"type": "xy"}],
@@ -950,8 +1017,9 @@ def build_html(
             "Before vs after event distance",
             "Population activity and light intervals",
             "Light-end aligned delta PC score trajectories",
+            "Target-aligned PC score waterfall: positive is movement toward target",
         ],
-        vertical_spacing=0.032,
+        vertical_spacing=0.028,
         row_heights=row_heights,
     )
 
@@ -1349,6 +1417,123 @@ def build_html(
         col=1,
     )
 
+    target_rel = np.asarray(target_aligned_pc["relative_frames"], dtype=np.int64)
+    target_scores = np.asarray(target_aligned_pc["scores"], dtype=np.float32)
+    target_event_count = int(target_aligned_pc["event_count"])
+    if target_event_count > 0 and target_rel.size > 0:
+        event_y = np.arange(target_event_count, dtype=np.int64)
+        finite_target = target_scores[np.isfinite(target_scores)]
+        if finite_target.size:
+            z_abs = float(max(np.percentile(np.abs(finite_target), 98), 1e-6))
+        else:
+            z_abs = 1.0
+
+        customdata = np.empty(target_scores.shape + (4,), dtype=object)
+        event_indices = list(target_aligned_pc["event_indices"])
+        event_start_times = list(target_aligned_pc["event_start_times"])
+        event_end_times = list(target_aligned_pc["event_end_times"])
+        event_phases = list(target_aligned_pc["phases"])
+        for row_idx in range(target_event_count):
+            customdata[row_idx, :, 0] = event_indices[row_idx]
+            customdata[row_idx, :, 1] = event_start_times[row_idx]
+            customdata[row_idx, :, 2] = event_end_times[row_idx]
+            customdata[row_idx, :, 3] = PHASE_LABELS.get(event_phases[row_idx], event_phases[row_idx])
+
+        fig.add_trace(
+            go.Heatmap(
+                x=target_rel,
+                y=event_y,
+                z=target_scores,
+                zmid=0.0,
+                zmin=-z_abs,
+                zmax=z_abs,
+                colorscale=[
+                    [0.0, "#2563eb"],
+                    [0.5, "#f8fafc"],
+                    [1.0, "#dc2626"],
+                ],
+                colorbar={
+                    "title": "Target-aligned<br>delta PC score",
+                    "len": 0.16,
+                    "y": 0.075,
+                    "yanchor": "middle",
+                },
+                name="target-aligned event waterfall",
+                customdata=customdata,
+                hovertemplate=(
+                    "event=%{customdata[0]}<br>phase=%{customdata[3]}"
+                    "<br>light start=%{customdata[1]:.0f}<br>light end=%{customdata[2]:.0f}"
+                    "<br>relative frame=%{x:.0f}<br>target-aligned delta=%{z:.4f}<extra></extra>"
+                ),
+            ),
+            row=10,
+            col=1,
+        )
+
+        xref10, yref10 = subplot_axis_refs(fig, 10)
+        fig.add_shape(
+            type="line",
+            x0=0,
+            x1=0,
+            y0=0,
+            y1=1,
+            xref=xref10,
+            yref=f"{yref10} domain",
+            line={"color": "#111827", "width": 1.4, "dash": "dot"},
+        )
+        fig.add_annotation(
+            x=0,
+            y=0.96,
+            xref=xref10,
+            yref=f"{yref10} domain",
+            text="light end",
+            showarrow=False,
+            yanchor="top",
+            xshift=8,
+            bgcolor="rgba(255,255,255,0.82)",
+            bordercolor="#111827",
+            borderwidth=1,
+            font={"size": 12, "color": "#111827"},
+        )
+
+        boundaries = [
+            idx for idx in range(1, target_event_count)
+            if event_phases[idx] != event_phases[idx - 1]
+        ]
+        for boundary in boundaries:
+            fig.add_shape(
+                type="line",
+                x0=float(target_rel[0]),
+                x1=float(target_rel[-1]),
+                y0=float(boundary) - 0.5,
+                y1=float(boundary) - 0.5,
+                xref=xref10,
+                yref=yref10,
+                line={"color": "#111827", "width": 1.0, "dash": "dash"},
+            )
+
+        if target_event_count > 1:
+            y_tick_step = max(1, int(np.ceil(target_event_count / 12)))
+            y_ticks = event_y[::y_tick_step]
+            fig.update_yaxes(
+                tickmode="array",
+                tickvals=y_ticks.astype(float).tolist(),
+                ticktext=[str(int(v)) for v in y_ticks],
+                autorange="reversed",
+                row=10,
+                col=1,
+            )
+    else:
+        fig.add_annotation(
+            x=0.5,
+            y=0.5,
+            xref="x10 domain",
+            yref="y10 domain",
+            text="No valid target-aligned event windows",
+            showarrow=False,
+            font={"size": 14, "color": "#64748b"},
+        )
+
     variance_line = "Explained variance: " + " | ".join(
         f"PC{i + 1}={float(v):.1f}%" for i, v in enumerate(pca_variance_percent)
     )
@@ -1385,7 +1570,7 @@ def build_html(
         template="plotly_white",
         font={"size": 14},
         hoverlabel={"font_size": 13},
-        height=4300,
+        height=4900,
         width=1720,
         margin={"l": 88, "r": 390, "t": 310, "b": 90},
         **legend_layout,
@@ -1413,6 +1598,8 @@ def build_html(
     fig.update_yaxes(title_text="Activity / light", row=8, col=1)
     fig.update_xaxes(title_text="Frame relative to light end", row=9, col=1)
     fig.update_yaxes(title_text="Delta PC score from frame 0 (offset)", row=9, col=1)
+    fig.update_xaxes(title_text="Frame relative to light end", row=10, col=1)
+    fig.update_yaxes(title_text="Light event (ordered by time)", row=10, col=1)
     fig.update_annotations(font_size=16)
     for annotation in fig.layout.annotations:
         text = str(annotation.text)
@@ -1516,6 +1703,14 @@ def build_report() -> dict[str, Any]:
         intervals=intervals,
         pc_offsets=pc_offsets,
     )
+    target_aligned_pc = build_target_aligned_pc_waterfall(
+        times=times,
+        pc_scores=pc_scores,
+        intervals=intervals,
+        target_current=target_current,
+        train_cutoff_frame=train_cutoff_frame,
+        rl_start_frame=rl_start_frame,
+    )
 
     build_html(
         html_out=html_out,
@@ -1538,6 +1733,7 @@ def build_report() -> dict[str, Any]:
         lag_data=lag_data,
         metrics=metrics,
         light_end_pc=light_end_pc,
+        target_aligned_pc=target_aligned_pc,
     )
 
     payload = build_summary(

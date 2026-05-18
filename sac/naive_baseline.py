@@ -47,7 +47,7 @@ except ImportError:
     batch_denoise_median_sg = None
 
 
-DEFAULT_NAIVE_SIGNED_ERROR_THRESHOLD = 1.0
+DEFAULT_NAIVE_SIGNED_ERROR_THRESHOLD = 1.5
 
 
 def find_most_light_responsive_neuron(ratio: np.ndarray, e: np.ndarray) -> dict[str, Any]:
@@ -902,7 +902,7 @@ def run_naive_online_inference(
     zmq_host: str = "127.0.0.1",
     zmq_port: int = 33091,
     channel_index: int = 0,
-    duration_sec: float = 300.0,
+    duration_sec: float = -1.0,
     labjack_enabled: bool = False,
     signal_field: str = RAW_SIGNAL_FIELD,
     output_channel_sources: Optional[str] = "red,green,ratio",
@@ -1192,7 +1192,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument(
         "--duration_sec",
         type=float,
-        default=300.0,
+        default = -1.0,
         help="Inference duration in seconds. Use <=0 to run until Ctrl+C.",
     )
     return ap.parse_args()
