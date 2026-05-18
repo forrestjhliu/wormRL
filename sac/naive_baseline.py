@@ -47,6 +47,9 @@ except ImportError:
     batch_denoise_median_sg = None
 
 
+DEFAULT_NAIVE_SIGNED_ERROR_THRESHOLD = 1.0
+
+
 def find_most_light_responsive_neuron(ratio: np.ndarray, e: np.ndarray) -> dict[str, Any]:
     """Find the neuron whose next-step change is most affected by light on/off."""
     if ratio.ndim != 2:
@@ -377,14 +380,14 @@ def decide_actions(
     neuron_trace: np.ndarray,
     target_value: float,
     light_effect_direction: int,
-    deadband: float,
+    error_scale: float,
+    signed_error_threshold: float,
     cooldown_steps: int,
 ) -> np.ndarray:
     """
     Naive policy:
-    - If light tends to increase the selected neuron, light on below target.
-    - If light tends to decrease the selected neuron, light on above target.
-    - Light off when value is inside the target band or light would push away.
+    - Compute standardized_signed_error = direction * (target - value) / error_scale.
+    - Light on only when standardized_signed_error exceeds signed_error_threshold.
     - Optional cooldown suppresses dense consecutive lights.
     """
     actions = np.zeros(neuron_trace.shape[0], dtype=np.int64)
@@ -395,7 +398,8 @@ def decide_actions(
             value=float(v),
             target_value=target_value,
             light_effect_direction=light_effect_direction,
-            deadband=deadband,
+            error_scale=error_scale,
+            signed_error_threshold=signed_error_threshold,
         )
 
         if cooldown > 0:
@@ -413,17 +417,21 @@ def decide_action_for_value(
     value: float,
     target_value: float,
     light_effect_direction: int,
-    deadband: float,
+    error_scale: float,
+    signed_error_threshold: float,
 ) -> int:
     """Return one naive light action for one scalar neuron value."""
     if not np.isfinite(value):
         return 0
 
-    err = float(target_value) - float(value)
-    if abs(err) <= float(deadband):
+    scale = float(error_scale)
+    if not np.isfinite(scale) or scale <= 0.0:
         return 0
+
     direction = 1 if int(light_effect_direction) >= 0 else -1
-    return int(1 if err * float(direction) > 0.0 else 0)
+    signed_error = float(direction) * (float(target_value) - float(value))
+    standardized_signed_error = signed_error / scale
+    return int(1 if standardized_signed_error > float(signed_error_threshold) else 0)
 
 
 def finite_mean(x: np.ndarray) -> float:
@@ -600,6 +608,7 @@ def select_naive_policy_parameters(
     target_last_k: int,
     deadband_arg: Optional[float],
     deadband_scale: float,
+    signed_error_threshold: float = DEFAULT_NAIVE_SIGNED_ERROR_THRESHOLD,
 ) -> dict[str, Any]:
     # target_last_k is kept for existing callers; default target now matches SAC post_light_mean.
     _ = target_last_k
@@ -643,13 +652,17 @@ def select_naive_policy_parameters(
             "target_mode": "manual",
         }
 
+    trace_std = float(np.nanstd(selected_trace))
+    if not np.isfinite(trace_std) or trace_std <= 0:
+        trace_std = 1.0
+    error_scale = trace_std
+
     if deadband_arg is None:
-        trace_std = float(np.nanstd(selected_trace))
-        if not np.isfinite(trace_std) or trace_std <= 0:
-            trace_std = 1.0
-        deadband = float(deadband_scale) * trace_std
+        threshold = float(signed_error_threshold)
+        deadband = threshold * error_scale
     else:
         deadband = float(deadband_arg)
+        threshold = deadband / error_scale
 
     selected_improvement = estimate_light_improvement_for_neuron(
         ratio,
@@ -667,6 +680,8 @@ def select_naive_policy_parameters(
         "target_value": float(target_value),
         "target": target_info,
         "deadband": float(deadband),
+        "error_scale": float(error_scale),
+        "signed_error_threshold": float(threshold),
     }
 
 
@@ -902,7 +917,8 @@ def run_naive_online_inference(
     target_value_arg: Optional[float] = None,
     target_last_k: int = 50,
     deadband_arg: Optional[float] = None,
-    deadband_scale: float = 0.1,
+    deadband_scale: float = DEFAULT_NAIVE_SIGNED_ERROR_THRESHOLD,
+    signed_error_threshold: float = DEFAULT_NAIVE_SIGNED_ERROR_THRESHOLD,
     cooldown_steps: int = 0,
     inference_guard_enabled: bool = DEFAULT_TRAIN_CONFIG.inference_guard_enabled,
     inference_duty_window_frames: int = DEFAULT_TRAIN_CONFIG.inference_duty_window_frames,
@@ -942,6 +958,7 @@ def run_naive_online_inference(
         target_last_k=int(target_last_k),
         deadband_arg=deadband_arg,
         deadband_scale=float(deadband_scale),
+        signed_error_threshold=float(signed_error_threshold),
     )
     selected_idx = int(policy["selected_idx"])
     selected_id = int(policy["selected_neuron_id"])
@@ -949,12 +966,16 @@ def run_naive_online_inference(
     light_effect_direction = int(selected_effect["light_effect_direction"])
     target_value = float(policy["target_value"])
     deadband = float(policy["deadband"])
+    error_scale = float(policy["error_scale"])
+    signed_error_threshold = float(policy["signed_error_threshold"])
 
     print(
         "[naive-online] selected most-improved neuron: "
         f"index={selected_idx}, id={selected_id}, "
         f"effect={float(selected_effect['effect_size']):.6f}, "
-        f"direction={light_effect_direction}, target={target_value:.6f}, deadband={deadband:.6f}"
+        f"direction={light_effect_direction}, target={target_value:.6f}, "
+        f"signed_error_threshold={signed_error_threshold:.3f}, error_scale={error_scale:.6f}, "
+        f"deadband={deadband:.6f}"
     )
     print(f"[naive-online] running for {float(duration_sec):.1f}s, labjack={labjack_enabled}")
 
@@ -1008,7 +1029,8 @@ def run_naive_online_inference(
                 value=value,
                 target_value=target_value,
                 light_effect_direction=light_effect_direction,
-                deadband=deadband,
+                error_scale=error_scale,
+                signed_error_threshold=signed_error_threshold,
             )
 
             if cooldown > 0:
@@ -1139,9 +1161,20 @@ def parse_args() -> argparse.Namespace:
         "--deadband",
         type=float,
         default=None,
-        help="Absolute deadband around target. If omitted, uses deadband_scale * std(selected neuron).",
+        help="Legacy absolute deadband around target. If set, it is converted to a standardized threshold.",
     )
-    ap.add_argument("--deadband_scale", type=float, default=0.1, help="Scale for auto deadband.")
+    ap.add_argument(
+        "--signed_error_threshold",
+        type=float,
+        default=None,
+        help="Light only when direction * (target - value) / std(selected neuron) exceeds this threshold.",
+    )
+    ap.add_argument(
+        "--deadband_scale",
+        type=float,
+        default=DEFAULT_NAIVE_SIGNED_ERROR_THRESHOLD,
+        help="Legacy alias for signed_error_threshold when --deadband is omitted.",
+    )
     ap.add_argument("--cooldown_steps", type=int, default=0, help="Suppress immediate repeated lights.")
     ap.add_argument(
         "--inference_guard_enabled",
@@ -1190,6 +1223,11 @@ def main() -> None:
         target_last_k=int(args.target_last_k),
         deadband_arg=args.deadband,
         deadband_scale=float(args.deadband_scale),
+        signed_error_threshold=(
+            float(args.signed_error_threshold)
+            if args.signed_error_threshold is not None
+            else float(args.deadband_scale)
+        ),
         cooldown_steps=int(args.cooldown_steps),
         inference_guard_enabled=bool(args.inference_guard_enabled),
         inference_duty_window_frames=int(args.inference_duty_window_frames),
