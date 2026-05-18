@@ -111,7 +111,7 @@ def run_online_workflow(
     action_threshold: float = 0.5,
     checkpoint_subdir: str = "checkpoints",
     fill_policy: str = "carry",
-    channel_index: int = 0,
+    channel_index: int = 1,
     denoise_enabled: bool = DEFAULT_TRAIN_CONFIG.denoise_enabled,
     denoise_median_kernel: int = DEFAULT_TRAIN_CONFIG.denoise_median_kernel,
     denoise_savgol_window: int = DEFAULT_TRAIN_CONFIG.denoise_savgol_window,
@@ -907,7 +907,7 @@ if __name__ == "__main__":
     summary = run_online_workflow(
         h5_path=Path(DEFAULT_TRAIN_CONFIG.h5_path),
         out_dir=Path("outputs/closed_loop_dummy_test"),
-        mode="dummy",
+        mode="real",
         controller="sac",
         zmq_host="127.0.0.1",
         zmq_port=33091,
