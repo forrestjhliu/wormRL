@@ -14,6 +14,7 @@ SIGNAL_SOURCE_CHOICES = ("green", "red", "ratio")
 DEFAULT_SIGNAL_SOURCE = "green"
 RAW_SIGNAL_FIELD = "all_raw_signals"
 SIGNAL_FIELD_CHOICES = (RAW_SIGNAL_FIELD,)
+DEFAULT_CHANNEL_INDEX: int = 1
 
 fps: float = 5.0
 
@@ -43,6 +44,7 @@ class TrainConfig:
 
     h5_path: str = r"E:\Ikrma\20260518_closedloop_wormRL\realtime_results\post_analyze_20260518_18-54-05\data_loader_saved.h5"
     signal_source: str = DEFAULT_SIGNAL_SOURCE
+    channel_index: int = DEFAULT_CHANNEL_INDEX
     out_dir: str = os.path.join("outputs", "runs_discrete_sac")
     device: str = "auto"
     seed: int = 0

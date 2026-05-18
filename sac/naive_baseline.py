@@ -901,7 +901,7 @@ def run_naive_online_inference(
     out_dir: str,
     zmq_host: str = "127.0.0.1",
     zmq_port: int = 33091,
-    channel_index: int = 0,
+    channel_index: int = DEFAULT_TRAIN_CONFIG.channel_index,
     duration_sec: float = -1.0,
     labjack_enabled: bool = False,
     signal_field: str = RAW_SIGNAL_FIELD,
@@ -1138,7 +1138,7 @@ def parse_args() -> argparse.Namespace:
         "--channel_index",
         "--channel-index",
         type=int,
-        default=1,
+        default=defaults.channel_index,
         help="Which ZMQ fluorescence column to use (0=red, 1=green, 2=ratio).",
     )
 

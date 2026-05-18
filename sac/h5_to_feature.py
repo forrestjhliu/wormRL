@@ -424,10 +424,12 @@ def make_train_config(
     target_index: Optional[int],
     target_file: Optional[str],
     target_post_light_frames: int,
+    channel_index: int = DEFAULT_TRAIN_CONFIG.channel_index,
 ) -> TrainConfig:
     return TrainConfig(
         h5_path=str(h5_path),
         signal_source=signal_source,
+        channel_index=int(channel_index),
         out_dir=str(out_dir),
         device=device,
         seed=int(seed),

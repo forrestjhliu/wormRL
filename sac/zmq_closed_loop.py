@@ -113,7 +113,7 @@ def run_online_workflow(
     action_threshold: float = 0.5,
     checkpoint_subdir: str = "checkpoints",
     fill_policy: str = "carry",
-    channel_index: int = 1,
+    channel_index: int = DEFAULT_TRAIN_CONFIG.channel_index,
     denoise_enabled: bool = DEFAULT_TRAIN_CONFIG.denoise_enabled,
     denoise_median_kernel: int = DEFAULT_TRAIN_CONFIG.denoise_median_kernel,
     denoise_savgol_window: int = DEFAULT_TRAIN_CONFIG.denoise_savgol_window,
@@ -359,6 +359,7 @@ def run_online_workflow(
         target_index=target_index,
         target_file=target_file,
         target_post_light_frames=target_post_light_frames,
+        channel_index=int(channel_index),
     )
     print(f"[online] Training SAC ensemble ({ensemble_n} agents, {updates} steps, device={device})...")
     train_result = train_sac_from_arrays(train_features, train_light, cfg)
@@ -922,7 +923,7 @@ if __name__ == "__main__":
         zmq_host="127.0.0.1",
         zmq_port=33091,
         signal_source=DEFAULT_TRAIN_CONFIG.signal_source,
-        channel_index=1,
+        channel_index=DEFAULT_TRAIN_CONFIG.channel_index,
         max_frames=0,
         labjack_enabled=True,
         updates=DEFAULT_TRAIN_CONFIG.updates,

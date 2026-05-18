@@ -9,6 +9,7 @@ from sklearn.decomposition import PCA
 try:
     from .config import (
         DEFAULT_SIGNAL_SOURCE,
+        DEFAULT_CHANNEL_INDEX,
         DEFAULT_TARGET_POST_LIGHT_FRAME_START,
         DEFAULT_TARGET_POST_LIGHT_FRAMES,
         SIGNAL_SOURCE_CHOICES,
@@ -18,6 +19,7 @@ try:
 except ImportError:
     from config import (
         DEFAULT_SIGNAL_SOURCE,
+        DEFAULT_CHANNEL_INDEX,
         DEFAULT_TARGET_POST_LIGHT_FRAME_START,
         DEFAULT_TARGET_POST_LIGHT_FRAMES,
         SIGNAL_SOURCE_CHOICES,
@@ -556,7 +558,7 @@ class OnlineFeatureProjector:
         pca_components: np.ndarray,
         pca_mean: np.ndarray,
         stack_frames: int,
-        channel_index: int = 0,
+        channel_index: int = DEFAULT_CHANNEL_INDEX,
         fill_policy: str = "carry",
         denoise_enabled: bool = False,
         denoise_median_kernel: int = 7,
