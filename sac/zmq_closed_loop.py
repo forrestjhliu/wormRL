@@ -29,6 +29,7 @@ try:
     )
     from .train_sac import resolve_device, train_sac_from_arrays
     from .naive_baseline import (
+        DEFAULT_NAIVE_SIGNED_ERROR_THRESHOLD,
         decide_action_for_value,
         extract_online_neuron_value,
         run_naive_online_inference,
@@ -47,6 +48,7 @@ except ImportError:
     )
     from train_sac import resolve_device, train_sac_from_arrays
     from naive_baseline import (
+        DEFAULT_NAIVE_SIGNED_ERROR_THRESHOLD,
         decide_action_for_value,
         extract_online_neuron_value,
         run_naive_online_inference,
@@ -129,7 +131,8 @@ def run_online_workflow(
     naive_target_value: Optional[float] = None,
     naive_target_last_k: int = 50,
     naive_deadband: Optional[float] = None,
-    naive_deadband_scale: float = 0.1,
+    naive_deadband_scale: float = DEFAULT_NAIVE_SIGNED_ERROR_THRESHOLD,
+    naive_signed_error_threshold: float = DEFAULT_NAIVE_SIGNED_ERROR_THRESHOLD,
     naive_cooldown_steps: int = 0,
     # post-analysis
     analyze_h5: Optional[str] = None,
@@ -188,6 +191,7 @@ def run_online_workflow(
             target_last_k=int(naive_target_last_k),
             deadband_arg=naive_deadband,
             deadband_scale=float(naive_deadband_scale),
+            signed_error_threshold=float(naive_signed_error_threshold),
             cooldown_steps=int(naive_cooldown_steps),
         )
         result["controller"] = "naive"
@@ -282,6 +286,7 @@ def run_online_workflow(
             target_last_k=int(naive_target_last_k),
             deadband_arg=naive_deadband,
             deadband_scale=float(naive_deadband_scale),
+            signed_error_threshold=float(naive_signed_error_threshold),
         )
         result = _run_dummy_inference(
             out_dir=out_dir,
@@ -519,7 +524,8 @@ def _make_naive_action_fn(
     selected_id = int(policy["selected_neuron_id"])
     selected_effect = policy["selected_effect"]
     target_value = float(policy["target_value"])
-    deadband = float(policy["deadband"])
+    error_scale = float(policy["error_scale"])
+    signed_error_threshold = float(policy["signed_error_threshold"])
     light_effect_direction = int(selected_effect["light_effect_direction"])
     cooldown = 0
 
@@ -530,7 +536,8 @@ def _make_naive_action_fn(
             value=value,
             target_value=target_value,
             light_effect_direction=light_effect_direction,
-            deadband=deadband,
+            error_scale=error_scale,
+            signed_error_threshold=signed_error_threshold,
         )
         if cooldown > 0:
             raw_action = 0
