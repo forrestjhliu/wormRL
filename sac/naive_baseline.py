@@ -19,7 +19,11 @@ try:
         TARGET_MODE_CHOICES,
         TrainConfig,
     )
-    from .data_utils import compute_reward_signal, light_event_end_indices, resolve_post_light_frame_offsets
+    from .data_utils import (
+        compute_reward_signal,
+        light_event_end_indices,
+        resolve_post_light_frame_offsets,
+    )
     from .h5_to_feature import generate_messages_from_h5, load_light_labels_for_frame_times, messages_to_feature_matrix
 except ImportError:
     from config import (
@@ -30,7 +34,11 @@ except ImportError:
         TARGET_MODE_CHOICES,
         TrainConfig,
     )
-    from data_utils import compute_reward_signal, light_event_end_indices, resolve_post_light_frame_offsets
+    from data_utils import (
+        compute_reward_signal,
+        light_event_end_indices,
+        resolve_post_light_frame_offsets,
+    )
     from h5_to_feature import generate_messages_from_h5, load_light_labels_for_frame_times, messages_to_feature_matrix
 
 try:
@@ -108,6 +116,155 @@ def find_most_light_responsive_neuron(ratio: np.ndarray, e: np.ndarray) -> dict[
     }
 
 
+def _post_light_mean_targets(
+    ratio: np.ndarray,
+    e: np.ndarray,
+    *,
+    post_light_frames: int = DEFAULT_TRAIN_CONFIG.target_post_light_frames,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    ratio = np.asarray(ratio, dtype=np.float32)
+    e_bin = (np.asarray(e, dtype=np.float32).reshape(-1) > 0.5).astype(np.int64)
+    t = min(int(ratio.shape[0]), int(e_bin.shape[0]))
+    if t <= 0:
+        raise ValueError("empty ratio/e for post_light_mean targets")
+    ratio = ratio[:t]
+    e_bin = e_bin[:t]
+
+    offset_start, offset_end, offsets = resolve_post_light_frame_offsets(
+        post_light_frames=int(post_light_frames),
+    )
+    light_idx = light_event_end_indices(e_bin)
+    if light_idx.shape[0] == 0:
+        raise ValueError("post_light_mean targets found no light-on events")
+
+    candidate_idx = (light_idx[:, None].astype(np.int64) + offsets[None, :]).reshape(-1)
+    candidate_idx = np.unique(candidate_idx[(candidate_idx >= 0) & (candidate_idx < t)])
+    if candidate_idx.shape[0] == 0:
+        raise ValueError("post_light_mean targets found no candidate frames")
+
+    values = ratio[candidate_idx]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=RuntimeWarning)
+        targets = np.nanmean(values, axis=0).astype(np.float32)
+
+    finite_counts = np.isfinite(values).sum(axis=0)
+    metadata = {
+        "target_mode": "post_light_mean",
+        "post_light_frame_start": int(offset_start),
+        "post_light_frame_end": int(offset_end),
+        "light_event_count": int(light_idx.shape[0]),
+        "target_sample_count": int(candidate_idx.shape[0]),
+        "finite_target_count": int(np.isfinite(targets).sum()),
+        "min_finite_samples_per_target": int(finite_counts.min()) if finite_counts.size else 0,
+    }
+    return targets, metadata
+
+
+def _light_event_start_end_indices(e: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    light_on = (np.asarray(e).reshape(-1) > 0.5).astype(bool)
+    padded = np.concatenate([[False], light_on, [False]])
+    starts = np.flatnonzero(~padded[:-1] & padded[1:])
+    ends = np.flatnonzero(padded[:-1] & ~padded[1:]) - 1
+    return starts.astype(np.int64), ends.astype(np.int64)
+
+
+def find_most_light_improved_neuron(
+    ratio: np.ndarray,
+    e: np.ndarray,
+    *,
+    post_light_frames: int = DEFAULT_TRAIN_CONFIG.target_post_light_frames,
+    before_frames: int = DEFAULT_TRAIN_CONFIG.analysis_event_before_frames,
+    after_frames: int = DEFAULT_TRAIN_CONFIG.analysis_event_after_frames,
+) -> dict[str, Any]:
+    """Find the neuron with the largest event-window toward-target improvement."""
+    if ratio.ndim != 2:
+        raise ValueError(f"ratio must be 2D (T, F), got shape={ratio.shape}")
+    before_frames = int(before_frames)
+    after_frames = int(after_frames)
+    if before_frames < 1 or after_frames < 1:
+        raise ValueError(
+            f"before_frames and after_frames must be >= 1, got {before_frames}, {after_frames}"
+        )
+    if ratio.shape[0] < before_frames + after_frames + 1:
+        raise ValueError("ratio is too short for event-window improvement selection.")
+
+    e_bin = (np.asarray(e).reshape(-1) > 0.5).astype(np.int64)
+    if e_bin.shape[0] != ratio.shape[0]:
+        t = min(e_bin.shape[0], ratio.shape[0])
+        ratio = ratio[:t]
+        e_bin = e_bin[:t]
+
+    targets, target_metadata = _post_light_mean_targets(
+        ratio,
+        e_bin,
+        post_light_frames=int(post_light_frames),
+    )
+    valid_target = np.isfinite(targets)
+    if not bool(valid_target.any()):
+        raise ValueError("No finite post_light_mean targets for improvement selection.")
+
+    starts, ends = _light_event_start_end_indices(e_bin)
+    event_improvements = []
+    for start_idx, end_idx in zip(starts.tolist(), ends.tolist()):
+        before_idx = np.arange(start_idx - before_frames, start_idx, dtype=np.int64)
+        after_idx = np.arange(end_idx + 1, end_idx + 1 + after_frames, dtype=np.int64)
+        before_idx = before_idx[(before_idx >= 0) & (before_idx < ratio.shape[0])]
+        after_idx = after_idx[(after_idx >= 0) & (after_idx < ratio.shape[0])]
+        if before_idx.size == 0 or after_idx.size == 0:
+            continue
+        before_dist = np.abs(ratio[before_idx] - targets[None, :])
+        after_dist = np.abs(ratio[after_idx] - targets[None, :])
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", category=RuntimeWarning)
+            before = np.nanmean(before_dist, axis=0)
+            after = np.nanmean(after_dist, axis=0)
+        event_improvements.append(before - after)
+
+    if not event_improvements:
+        raise ValueError("No valid light events for event-window improvement selection.")
+
+    improvement = np.stack(event_improvements, axis=0).astype(np.float32)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=RuntimeWarning)
+        mean_improvement = np.nanmean(improvement, axis=0)
+        std_improvement = np.nanstd(improvement, axis=0)
+
+    score = np.where(valid_target & np.isfinite(mean_improvement), mean_improvement, -np.inf)
+    if not bool(np.isfinite(score).any()):
+        raise ValueError("No finite improvement scores for neuron selection.")
+    neuron_idx = int(np.argmax(score))
+
+    topk = min(10, score.shape[0])
+    finite_order_scores = np.nan_to_num(score, nan=-np.inf)
+    top_idx = np.argsort(finite_order_scores)[::-1][:topk]
+    top_list = []
+    for i in top_idx:
+        if not np.isfinite(score[i]):
+            continue
+        top_list.append(
+            {
+                "neuron_index": int(i),
+                "score_mean_event_improvement": float(score[i]),
+                "mean_event_improvement": float(mean_improvement[i]),
+                "std_event_improvement": float(std_improvement[i]),
+                "target_value": float(targets[i]),
+            }
+        )
+
+    return {
+        "neuron_index": neuron_idx,
+        "score_mean_event_improvement": float(score[neuron_idx]),
+        "mean_event_improvement": float(mean_improvement[neuron_idx]),
+        "std_event_improvement": float(std_improvement[neuron_idx]),
+        "target_value": float(targets[neuron_idx]),
+        "event_before_frames": int(before_frames),
+        "event_after_frames": int(after_frames),
+        "light_event_count": int(len(event_improvements)),
+        "top_improved_neurons": top_list,
+        "target": target_metadata,
+    }
+
+
 def estimate_light_effect_for_neuron(ratio: np.ndarray, e: np.ndarray, neuron_index: int) -> dict[str, Any]:
     """Estimate light effect direction and size for a specific neuron index."""
     if ratio.ndim != 2:
@@ -154,6 +311,68 @@ def estimate_light_effect_for_neuron(ratio: np.ndarray, e: np.ndarray, neuron_in
     }
 
 
+def estimate_light_improvement_for_neuron(
+    ratio: np.ndarray,
+    e: np.ndarray,
+    neuron_index: int,
+    target_value: float,
+    *,
+    before_frames: int = DEFAULT_TRAIN_CONFIG.analysis_event_before_frames,
+    after_frames: int = DEFAULT_TRAIN_CONFIG.analysis_event_after_frames,
+) -> dict[str, Any]:
+    """Estimate event-window improvement for one neuron's distance to its scalar target."""
+    if ratio.ndim != 2:
+        raise ValueError(f"ratio must be 2D (T, F), got shape={ratio.shape}")
+    if neuron_index < 0 or neuron_index >= ratio.shape[1]:
+        raise ValueError(f"neuron_index out of range: {neuron_index}, valid=[0, {ratio.shape[1]-1}]")
+    before_frames = int(before_frames)
+    after_frames = int(after_frames)
+    if before_frames < 1 or after_frames < 1:
+        raise ValueError(
+            f"before_frames and after_frames must be >= 1, got {before_frames}, {after_frames}"
+        )
+
+    e_bin = (np.asarray(e).reshape(-1) > 0.5).astype(np.int64)
+    t = min(ratio.shape[0], e_bin.shape[0])
+    if t < before_frames + after_frames + 1:
+        raise ValueError("Need more frames to estimate event-window improvement.")
+    trace = np.asarray(ratio[:t, neuron_index], dtype=np.float32)
+    e_bin = e_bin[:t]
+
+    starts, ends = _light_event_start_end_indices(e_bin)
+    event_improvements = []
+    for start_idx, end_idx in zip(starts.tolist(), ends.tolist()):
+        before_idx = np.arange(start_idx - before_frames, start_idx, dtype=np.int64)
+        after_idx = np.arange(end_idx + 1, end_idx + 1 + after_frames, dtype=np.int64)
+        before_idx = before_idx[(before_idx >= 0) & (before_idx < trace.shape[0])]
+        after_idx = after_idx[(after_idx >= 0) & (after_idx < trace.shape[0])]
+        if before_idx.size == 0 or after_idx.size == 0:
+            continue
+        before_dist = np.abs(trace[before_idx] - float(target_value))
+        after_dist = np.abs(trace[after_idx] - float(target_value))
+        before_dist = before_dist[np.isfinite(before_dist)]
+        after_dist = after_dist[np.isfinite(after_dist)]
+        if before_dist.size == 0 or after_dist.size == 0:
+            continue
+        event_improvements.append(float(before_dist.mean() - after_dist.mean()))
+
+    if not event_improvements:
+        raise ValueError(f"Selected neuron {neuron_index} has no finite event-window improvement.")
+
+    improvement = np.asarray(event_improvements, dtype=np.float32)
+
+    return {
+        "neuron_index": int(neuron_index),
+        "mean_event_improvement": float(np.mean(improvement)),
+        "std_event_improvement": float(np.std(improvement)),
+        "positive_event_improvement_ratio": float(np.mean(improvement > 0.0)),
+        "event_before_frames": int(before_frames),
+        "event_after_frames": int(after_frames),
+        "target_value": float(target_value),
+        "light_event_count": int(improvement.shape[0]),
+    }
+
+
 def decide_actions(
     neuron_trace: np.ndarray,
     target_value: float,
@@ -163,8 +382,9 @@ def decide_actions(
 ) -> np.ndarray:
     """
     Naive policy:
-    - Light on when value < target - deadband.
-    - Light off when value is inside/above the target band.
+    - If light tends to increase the selected neuron, light on below target.
+    - If light tends to decrease the selected neuron, light on above target.
+    - Light off when value is inside the target band or light would push away.
     - Optional cooldown suppresses dense consecutive lights.
     """
     actions = np.zeros(neuron_trace.shape[0], dtype=np.int64)
@@ -196,14 +416,14 @@ def decide_action_for_value(
     deadband: float,
 ) -> int:
     """Return one naive light action for one scalar neuron value."""
-    _ = light_effect_direction
     if not np.isfinite(value):
         return 0
 
     err = float(target_value) - float(value)
     if abs(err) <= float(deadband):
         return 0
-    return int(1 if err > 0 else 0)
+    direction = 1 if int(light_effect_direction) >= 0 else -1
+    return int(1 if err * float(direction) > 0.0 else 0)
 
 
 def finite_mean(x: np.ndarray) -> float:
@@ -383,7 +603,7 @@ def select_naive_policy_parameters(
 ) -> dict[str, Any]:
     # target_last_k is kept for existing callers; default target now matches SAC post_light_mean.
     _ = target_last_k
-    responsive = find_most_light_responsive_neuron(ratio, e)
+    improvement = find_most_light_improved_neuron(ratio, e)
 
     if neuron_id is not None:
         matches = np.flatnonzero(np.asarray(neuron_ids, dtype=np.int64) == int(neuron_id))
@@ -393,7 +613,7 @@ def select_naive_policy_parameters(
     elif neuron_index is not None:
         selected_idx = int(neuron_index)
     else:
-        selected_idx = int(responsive["neuron_index"])
+        selected_idx = int(improvement["neuron_index"])
 
     if selected_idx < 0 or selected_idx >= ratio.shape[1]:
         raise ValueError(f"selected neuron index out of range: {selected_idx}, valid=[0, {ratio.shape[1]-1}]")
@@ -405,12 +625,17 @@ def select_naive_policy_parameters(
         raise ValueError(f"Selected neuron index {selected_idx} has no finite values.")
 
     if target_value_arg is None:
-        target_info = estimate_post_light_mean_target(
-            selected_trace,
-            e,
-            post_light_frames=DEFAULT_TRAIN_CONFIG.target_post_light_frames,
-        )
-        target_value = float(target_info["target_value"])
+        if selected_idx == int(improvement["neuron_index"]):
+            target_value = float(improvement["target_value"])
+            target_info = dict(improvement["target"])
+            target_info["target_value"] = float(target_value)
+        else:
+            target_info = estimate_post_light_mean_target(
+                selected_trace,
+                e,
+                post_light_frames=DEFAULT_TRAIN_CONFIG.target_post_light_frames,
+            )
+            target_value = float(target_info["target_value"])
     else:
         target_value = float(target_value_arg)
         target_info = {
@@ -426,9 +651,17 @@ def select_naive_policy_parameters(
     else:
         deadband = float(deadband_arg)
 
+    selected_improvement = estimate_light_improvement_for_neuron(
+        ratio,
+        e,
+        selected_idx,
+        target_value,
+    )
+
     return {
-        "responsive": responsive,
+        "improvement": improvement,
         "selected_effect": selected_effect,
+        "selected_improvement": selected_improvement,
         "selected_idx": int(selected_idx),
         "selected_neuron_id": int(np.asarray(neuron_ids, dtype=np.int64)[selected_idx]),
         "target_value": float(target_value),
@@ -675,7 +908,7 @@ def run_naive_online_inference(
     inference_duty_window_frames: int = DEFAULT_TRAIN_CONFIG.inference_duty_window_frames,
     inference_max_duty_cycle: float = DEFAULT_TRAIN_CONFIG.inference_max_duty_cycle,
 ) -> dict[str, Any]:
-    """Load data, select most light-responsive neuron, run ZMQ real-time inference.
+    """Load data, select most event-improved neuron, run ZMQ real-time inference.
 
     Saves ``naive_online_result.json`` to ``out_dir``.
     """
@@ -718,7 +951,7 @@ def run_naive_online_inference(
     deadband = float(policy["deadband"])
 
     print(
-        "[naive-online] selected most-responsive neuron: "
+        "[naive-online] selected most-improved neuron: "
         f"index={selected_idx}, id={selected_id}, "
         f"effect={float(selected_effect['effect_size']):.6f}, "
         f"direction={light_effect_direction}, target={target_value:.6f}, deadband={deadband:.6f}"

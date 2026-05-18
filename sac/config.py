@@ -81,6 +81,8 @@ class TrainConfig:
     target_index: Optional[int] = None
     target_file: Optional[str] = None
     target_post_light_frames: int = DEFAULT_TARGET_POST_LIGHT_FRAMES
+    analysis_event_before_frames: int = 3
+    analysis_event_after_frames: int = 5
 
     denoise_enabled: bool = False
     denoise_median_kernel: int = 7
@@ -142,6 +144,8 @@ def add_train_args(ap: argparse.ArgumentParser, defaults: Optional[TrainConfig] 
     ap.add_argument("--target_mode", type=str, default=cfg.target_mode, choices=TARGET_MODE_CHOICES)
     ap.add_argument("--target_index", type=int, default=cfg.target_index)
     ap.add_argument("--target_file", type=str, default=cfg.target_file)
+    ap.add_argument("--analysis_event_before_frames", type=int, default=cfg.analysis_event_before_frames)
+    ap.add_argument("--analysis_event_after_frames", type=int, default=cfg.analysis_event_after_frames)
     ap.add_argument("--denoise_enabled", action=argparse.BooleanOptionalAction, default=cfg.denoise_enabled)
     ap.add_argument("--denoise_median_kernel", type=int, default=cfg.denoise_median_kernel)
     ap.add_argument("--denoise_savgol_window", type=int, default=cfg.denoise_savgol_window)
