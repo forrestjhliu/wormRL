@@ -38,7 +38,7 @@ class TrainConfig:
     Edit defaults here to try different training hyperparameters.
     """
 
-    h5_path: str = r"E:\Ikrma\20260518_closedloop_wormRL\realtime_results\post_analyze_20260518_17-07-35\data_loader_saved.h5"
+    h5_path: str = r"E:\Ikrma\20260518_closedloop_wormRL\realtime_results\post_analyze_20260518_18-54-05\data_loader_saved.h5"
     signal_source: str = DEFAULT_SIGNAL_SOURCE
     out_dir: str = os.path.join("outputs", "runs_discrete_sac")
     device: str = "auto"
@@ -91,7 +91,7 @@ class TrainConfig:
 
     inference_guard_enabled: bool = True
     inference_duty_window_frames: int = 60
-    inference_max_duty_cycle: float = 0.167
+    inference_max_duty_cycle: float = 1.0
 
 
 DEFAULT_TRAIN_CONFIG = TrainConfig()
