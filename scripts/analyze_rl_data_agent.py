@@ -35,6 +35,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 try:
+    from sac.config import fps
     from sac.sac_agent import MLP
 except Exception as exc:  # pragma: no cover - fallback only for unusual imports
     raise RuntimeError("Could not import sac.sac_agent.MLP; run from repo root with pixi.") from exc
@@ -197,7 +198,7 @@ def compute_reward_window(
     states: np.ndarray,
     light: np.ndarray,
     target: np.ndarray,
-    horizon: int = 3,
+    horizon: int = int(3 * fps),
 ) -> Dict[str, Any]:
     states = np.asarray(states, dtype=np.float32)
     light = np.asarray(light, dtype=np.float32).reshape(-1)
@@ -254,8 +255,8 @@ def describe_array(x: np.ndarray, prefix: str = "") -> Dict[str, float]:
 def event_triggered_mean(
     values: np.ndarray,
     light: np.ndarray,
-    pre: int = 30,
-    post: int = 60,
+    pre: int = int(30 * fps),
+    post: int = int(60 * fps),
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     values = np.asarray(values, dtype=np.float32)
     if values.ndim == 1:
@@ -290,7 +291,7 @@ def analyze_dataset(
     use_scores = scores[:, :pca_dim]
     states = build_stacked_states(use_scores, stack_frames=stack_frames)
     valid_states = states[np.isfinite(states).all(axis=1)]
-    target = valid_states[-min(50, len(valid_states)) :].mean(axis=0) if len(valid_states) else np.zeros(
+    target = valid_states[-min(int(50 * fps), len(valid_states)) :].mean(axis=0) if len(valid_states) else np.zeros(
         pca_dim * stack_frames, dtype=np.float32
     )
     rewards = compute_reward_window(states, bundle.light, target=target)
@@ -325,11 +326,11 @@ def analyze_dataset(
         signal_filled.std(axis=0, keepdims=True) + 1e-6
     )
     mean_activity = z_signal.mean(axis=1)
-    offsets, eta, eta_mean = event_triggered_mean(mean_activity, bundle.light, pre=30, post=60)
+    offsets, eta, eta_mean = event_triggered_mean(mean_activity, bundle.light, pre=int(30 * fps), post=int(60 * fps))
     if eta.size:
         base_mask = offsets < 0
-        early_mask = (offsets >= 0) & (offsets <= 10)
-        late_mask = (offsets >= 11) & (offsets <= 40)
+        early_mask = (offsets >= 0) & (offsets <= int(10 * fps))
+        late_mask = (offsets >= int(11 * fps)) & (offsets <= int(40 * fps))
         event_stats = {
             "event_windows": int(eta.shape[0]),
             "event_baseline_mean_activity": float(np.nanmean(eta_mean[base_mask, 0])),
@@ -389,7 +390,7 @@ def analyze_dataset(
     if rewards.get("n", 0):
         with reward_csv.open("w", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
-            writer.writerow(["index", "light_action", "distance_to_target", "raw_reward_dt_to_dt3", "action_only_reward"])
+            writer.writerow(["index", "light_action", "distance_to_target", f"raw_reward_dt_to_dt{int(3 * fps)}", "action_only_reward"])
             for idx, action, dist, raw, aon in zip(
                 rewards["indices"], rewards["actions"], rewards["distance_t"], rewards["raw"], rewards["action_only_raw"]
             ):
@@ -619,7 +620,7 @@ def analyze_agent(
 ) -> Dict[str, Any]:
     cfg = load_json(agent_out_dir / "config.json")
     pca_dim = int(cfg.get("pca_dim", 6))
-    stack_frames = int(cfg.get("stack_frames", 5))
+    stack_frames = int(cfg.get("stack_frames", int(5 * fps)))
     hidden = int(cfg.get("hidden", 64))
     state_dim = pca_dim * stack_frames
     ckpt_dir = agent_out_dir / "checkpoints"
@@ -966,7 +967,7 @@ def generate_report(
             f"PC-light 相关前几项为 {[short_float(v, 3) for v in s['pc_light_corr'][:4]]}。"
         )
         lines.append(
-            f"- 以训练里的 `mean_last` 目标和 horizon=3 计算，raw reward 均值 "
+            f"- 以训练里的 `mean_last` 目标和 horizon={int(3 * fps)} 计算，raw reward 均值 "
             f"{short_float(s.get('raw_reward_mean'))}，正 reward 比例 "
             f"{short_float(100 * s.get('raw_reward_positive_fraction', float('nan')), 2)}%。"
         )
@@ -1073,7 +1074,7 @@ def main() -> None:
     cfg = load_json(args.agent_out_dir / "config.json") if (args.agent_out_dir / "config.json").exists() else {}
     signal_source = args.signal_source or cfg.get("signal_source", "green")
     pca_dim = int(cfg.get("pca_dim", 6))
-    stack_frames = int(cfg.get("stack_frames", 5))
+    stack_frames = int(cfg.get("stack_frames", int(5 * fps)))
 
     command_record = {
         "argv": sys.argv,

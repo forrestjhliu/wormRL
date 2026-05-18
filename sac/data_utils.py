@@ -12,6 +12,7 @@ try:
         DEFAULT_TARGET_POST_LIGHT_FRAME_START,
         DEFAULT_TARGET_POST_LIGHT_FRAMES,
         SIGNAL_SOURCE_CHOICES,
+        fps,
     )
     from .sac_agent import Replay
 except ImportError:
@@ -20,6 +21,7 @@ except ImportError:
         DEFAULT_TARGET_POST_LIGHT_FRAME_START,
         DEFAULT_TARGET_POST_LIGHT_FRAMES,
         SIGNAL_SOURCE_CHOICES,
+        fps,
     )
     from sac_agent import Replay
 
@@ -33,7 +35,7 @@ except ImportError:
         _sys.path.insert(0, _project_root)
     from utils.filter import batch_denoise_median_sg
 
-DEFAULT_REWARD_HORIZON = 3
+DEFAULT_REWARD_HORIZON = int(3 * fps)
 
 def to_np(x: np.ndarray) -> np.ndarray:
     return np.asarray(x)
@@ -146,7 +148,7 @@ def load_h5(h5_path: str, signal_source: str = DEFAULT_SIGNAL_SOURCE) -> Tuple[n
 
 
 def build_states(
-    ratio_t116: np.ndarray, pca_dim: int = 4, stack_frames: int = 5
+    ratio_t116: np.ndarray, pca_dim: int = 4, stack_frames: int = int(5 * fps)
 ) -> Tuple[np.ndarray, PCA]:
     """对单帧 116 维做 PCA，然后堆叠前 stack_frames 帧，得到 20 维状态。"""
     # 单帧 PCA: 116 -> 4
@@ -183,7 +185,7 @@ def build_states(
 def project_states_with_pca(
     ratio_t116: np.ndarray,
     pca: PCA,
-    stack_frames: int = 5,
+    stack_frames: int = int(5 * fps),
 ) -> np.ndarray:
     """Project new time-major features with an existing PCA, then stack frames."""
     ratio_t116 = np.asarray(ratio_t116, dtype=np.float32)

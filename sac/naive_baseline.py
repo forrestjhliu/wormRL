@@ -1048,12 +1048,12 @@ def run_naive_online_inference(
                 action1_count += 1
                 if labjack_sender is not None:
                     labjack_sender.send_operations([
-                        labjack_sender.make_operation(1000, [0, 0, 0, 0, 0, 0, 0, 1]),
+                        labjack_sender.make_operation(DEFAULT_TRAIN_CONFIG.light_pulse_ms, [0, 0, 0, 0, 0, 0, 0, 1]),
                         labjack_sender.make_operation(0, [0, 0, 0, 0, 0, 0, 0, 0]),
                     ])
                     print(
                         f"[naive-online] frame={frames:5d} value={value:.6f} "
-                        ">>> LIGHT ON (channel 7, 1000ms) <<<"
+                        f">>> LIGHT ON (channel 7, {DEFAULT_TRAIN_CONFIG.light_pulse_ms}ms) <<<"
                     )
             elif frames % 100 == 0:
                 guard_suffix = f", blocked={block_reason}" if block_reason else ""
