@@ -1159,7 +1159,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument(
         "--duration_sec",
         type=float,
-        default=300.0,
+        default=-1.0,
         help="Inference duration in seconds. Use <=0 to run until Ctrl+C.",
     )
     return ap.parse_args()
