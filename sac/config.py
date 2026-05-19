@@ -17,7 +17,7 @@ RAW_SIGNAL_FIELD = "all_raw_signals"
 SIGNAL_FIELD_CHOICES = (RAW_SIGNAL_FIELD,)
 DEFAULT_CHANNEL_INDEX: int = 1
 
-fps: float = 5.0
+fps: float = 1.0
 
 # post_light_mean averages frames at offsets relative to each light event end.
 # 0 = the final light-on frame; 1 = the first frame after the light turns off.

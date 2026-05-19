@@ -1168,9 +1168,9 @@ def _run_post_analysis(
 if __name__ == "__main__":
     summary = run_online_workflow(
         h5_path=Path(DEFAULT_TRAIN_CONFIG.h5_path),
-        out_dir=Path(r"E:\Ikrma\20260519_closedloop_wormRL\realtime_results\post_analyze_train"),
+        out_dir=Path(r"E:\Ikrma\20260519_closedloop_wormRL\realtime_results\dummy_20260519_17-39-46"),
         mode="dummy",
-        controller="naive",
+        controller="sac",
         zmq_host="127.0.0.1",
         zmq_port=33091,
         signal_source=DEFAULT_TRAIN_CONFIG.signal_source,
