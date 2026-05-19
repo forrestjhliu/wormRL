@@ -440,6 +440,12 @@ def run_online_workflow(
     offline_ids = neuron_ids
     pca_components = np.load(out_dir / "pca_components.npy").astype(np.float32)
     pca_mean = np.load(out_dir / "pca_mean.npy").astype(np.float32).reshape(-1)
+    pca_score_scale_path = out_dir / "pca_score_scale.npy"
+    pca_score_scale = (
+        np.load(pca_score_scale_path).astype(np.float32).reshape(-1)
+        if pca_score_scale_path.exists()
+        else None
+    )
     target_state = np.load(out_dir / "target_state.npy").astype(np.float32).reshape(-1)
     target_neuron_stats = {}
     target_neuron_stats_path = out_dir / "target_neuron_stats.json"
@@ -455,6 +461,7 @@ def run_online_workflow(
         pca_components=pca_components,
         pca_mean=pca_mean,
         stack_frames=int(agent_meta["stack_frames"]),
+        pca_score_scale=pca_score_scale,
         channel_index=channel_index,
         fill_policy=fill_policy,
         ava_id=result_ava_id,

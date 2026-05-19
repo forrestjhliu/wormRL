@@ -217,7 +217,14 @@ def build_states(
         )
 
     pca = PCA(n_components=pca_dim, random_state=0)
-    z_t4 = pca.fit_transform(ratio_t116)  # (T, 4)
+    z_t4 = pca.fit_transform(ratio_t116).astype(np.float32)  # (T, 4)
+    if extra_frame_feature is not None:
+        score_scale = np.sqrt(np.asarray(pca.explained_variance_, dtype=np.float32)).reshape(1, -1)
+        score_scale = np.where(np.isfinite(score_scale) & (score_scale > 1e-8), score_scale, 1.0)
+        z_t4 = (z_t4 / score_scale).astype(np.float32)
+        pca.score_scale_ = score_scale.reshape(-1).astype(np.float32)
+    else:
+        pca.score_scale_ = np.ones((int(pca_dim),), dtype=np.float32)
     z_t4[empty_frame_mask] = np.nan
 
     if extra_frame_feature is not None:
@@ -263,6 +270,11 @@ def project_states_with_pca(
         ratio_t116 = np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
 
     z_t = pca.transform(ratio_t116).astype(np.float32)
+    score_scale = getattr(pca, "score_scale_", None)
+    if score_scale is not None:
+        score_scale = np.asarray(score_scale, dtype=np.float32).reshape(1, -1)
+        score_scale = np.where(np.isfinite(score_scale) & (score_scale > 1e-8), score_scale, 1.0)
+        z_t = (z_t / score_scale).astype(np.float32)
     z_t[empty_frame_mask] = np.nan
     if extra_frame_feature is not None:
         extra = np.asarray(extra_frame_feature, dtype=np.float32).reshape(-1, 1)
@@ -652,6 +664,7 @@ class OnlineFeatureProjector:
         pca_components: np.ndarray,
         pca_mean: np.ndarray,
         stack_frames: int,
+        pca_score_scale: Optional[np.ndarray] = None,
         channel_index: int = DEFAULT_CHANNEL_INDEX,
         fill_policy: str = "carry",
         ava_id: Optional[int] = None,
@@ -667,6 +680,16 @@ class OnlineFeatureProjector:
 
         self.pca_components = np.asarray(pca_components, dtype=np.float32)
         self.pca_mean = np.asarray(pca_mean, dtype=np.float32).reshape(-1)
+        if pca_score_scale is None:
+            self.pca_score_scale = np.ones((self.pca_components.shape[0],), dtype=np.float32)
+        else:
+            scale = np.asarray(pca_score_scale, dtype=np.float32).reshape(-1)
+            if scale.shape[0] != self.pca_components.shape[0]:
+                raise ValueError(
+                    "pca_score_scale length mismatch: "
+                    f"{scale.shape[0]} vs {self.pca_components.shape[0]}"
+                )
+            self.pca_score_scale = np.where(np.isfinite(scale) & (scale > 1e-8), scale, 1.0).astype(np.float32)
         self.stack_frames = int(stack_frames)
         self.channel_index = int(channel_index)
         self.fill_policy = str(fill_policy)
@@ -749,6 +772,7 @@ class OnlineFeatureProjector:
 
     def _project_frame_feature(self, feature: np.ndarray) -> np.ndarray:
         pca_z = np.matmul(feature - self.pca_mean, self.pca_components.T).astype(np.float32)
+        pca_z = (pca_z / self.pca_score_scale).astype(np.float32)
         if self.target_neuron_col is None:
             return pca_z
         raw_value = float(feature[int(self.target_neuron_col)])
