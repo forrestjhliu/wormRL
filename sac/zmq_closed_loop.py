@@ -1173,8 +1173,8 @@ def _run_post_analysis(
 if __name__ == "__main__":
     summary = run_online_workflow(
         h5_path=Path(DEFAULT_TRAIN_CONFIG.h5_path),
-        out_dir=Path(r"E:\Ikrma\20260519_closedloop_wormRL\realtime_results\dummy_20260519_17-39-46"),
-        mode="dummy",
+        out_dir=Path(r"E:\Ikrma\20260519_closedloop_wormRL\realtime_results\post_analyze_train_20260519_23-35-01"),
+        mode="real",
         controller="sac",
         zmq_host="127.0.0.1",
         zmq_port=33091,
@@ -1186,6 +1186,6 @@ if __name__ == "__main__":
         ensemble_n=DEFAULT_TRAIN_CONFIG.ensemble_n,
         device=DEFAULT_TRAIN_CONFIG.device,
         analyze_h5=None,
-        ava_id=47,
+        ava_id=1,
     )
     print(f"Done. Summary keys: {sorted(summary.keys())}")

@@ -67,7 +67,7 @@ except ImportError:
     batch_denoise_median_sg = None
 
 
-DEFAULT_NAIVE_SIGNED_ERROR_THRESHOLD = 1.5
+DEFAULT_NAIVE_SIGNED_ERROR_THRESHOLD = 0.5
 
 
 def find_most_light_responsive_neuron(ratio: np.ndarray, e: np.ndarray) -> dict[str, Any]:
@@ -658,7 +658,7 @@ def select_naive_policy_parameters(
     if not np.isfinite(trace_std) or trace_std <= 0:
         trace_std = 1.0
 
-    policy_light_effect_direction = int(selected_effect["light_effect_direction"])
+    policy_light_effect_direction = -int(selected_effect["light_effect_direction"])
     if ava_z_threshold_arg is not None:
         z_threshold = float(ava_z_threshold_arg)
         target_value = float(trace_mean + z_threshold * trace_std)

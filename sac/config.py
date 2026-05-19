@@ -43,7 +43,7 @@ class TrainConfig:
     Edit defaults here to try different training hyperparameters.
     """
 
-    h5_path: str = r"E:\Ikrma\20260519_closedloop_wormRL\realtime_results\post_analyze_train_20260519_17-39-46\data_loader_saved.h5"
+    h5_path: str = r"E:\Ikrma\20260519_closedloop_wormRL\realtime_results\post_analyze_train_20260519_23-35-01\data_loader_saved.h5"
     signal_source: str = DEFAULT_SIGNAL_SOURCE
     channel_index: int = DEFAULT_CHANNEL_INDEX
     out_dir: str = os.path.join("outputs", "runs_discrete_sac")
@@ -71,7 +71,7 @@ class TrainConfig:
 
     reward_on_action_only: bool = True
     reward_clip: float = 5.0
-    action_penalty_lambda: float = 0.05
+    action_penalty_lambda: float = 0.0
 
     ensemble_n: int = 20
     eval_every: int = 500
@@ -100,7 +100,7 @@ class TrainConfig:
     denoise_savgol_polyorder: int = 3
 
     inference_guard_enabled: bool = True
-    light_pulse_ms: int = int(1000 / fps)
+    light_pulse_ms: int = int(5000 / fps)
     inference_duty_window_frames: int = int(60 * fps)
     inference_max_duty_cycle: float = 1.0
 
