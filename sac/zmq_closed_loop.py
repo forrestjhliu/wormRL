@@ -616,13 +616,9 @@ def _make_naive_action_fn(
     cooldown_steps: int,
 ):
     policy_ava_id = int(policy["ava_id"])
-    selected_effect = policy["selected_effect"]
-    target_value = float(policy["target_value"])
-    error_scale = float(policy["error_scale"])
     signed_error_threshold = float(policy["signed_error_threshold"])
-    light_effect_direction = int(policy.get("policy_light_effect_direction", selected_effect["light_effect_direction"]))
-    trace_mean = policy.get("trace_mean")
-    trace_std = policy.get("trace_std")
+    trace_mean = float(policy["trace_mean"])
+    trace_std = float(policy["trace_std"])
     cooldown = 0
 
     def action_fn(msg: dict) -> Tuple[int, float, Dict[str, Any]]:
@@ -630,9 +626,8 @@ def _make_naive_action_fn(
         value = extract_online_neuron_value(msg, policy_ava_id, int(channel_index))
         raw_action = decide_action_for_value(
             value=value,
-            target_value=target_value,
-            light_effect_direction=light_effect_direction,
-            error_scale=error_scale,
+            trace_mean=trace_mean,
+            trace_std=trace_std,
             signed_error_threshold=signed_error_threshold,
         )
         if cooldown > 0:
@@ -641,8 +636,8 @@ def _make_naive_action_fn(
         elif raw_action == 1 and int(cooldown_steps) > 0:
             cooldown = int(cooldown_steps)
         value_z = None
-        if trace_mean is not None and trace_std is not None and float(trace_std) > 0:
-            value_z = (float(value) - float(trace_mean)) / float(trace_std)
+        if np.isfinite(value) and trace_std > 0:
+            value_z = (float(value) - trace_mean) / trace_std
         return int(raw_action), float(raw_action), {
             "coverage_ratio": float(np.isfinite(value)),
             "selected_value": float(value),
