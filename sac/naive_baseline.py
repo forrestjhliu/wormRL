@@ -623,21 +623,22 @@ def select_naive_policy_parameters(
     neuron_ids: np.ndarray,
     *,
     neuron_index: Optional[int],
-    neuron_id: Optional[int],
+    ava_id: Optional[int],
     target_value_arg: Optional[float],
     target_last_k: int,
     deadband_arg: Optional[float],
     deadband_scale: float,
     signed_error_threshold: float = DEFAULT_NAIVE_SIGNED_ERROR_THRESHOLD,
+    ava_z_threshold_arg: Optional[float] = None,
 ) -> dict[str, Any]:
     # target_last_k is kept for existing callers; default target now matches SAC post_light_mean.
     _ = target_last_k
     improvement = find_most_light_improved_neuron(ratio, e)
 
-    if neuron_id is not None:
-        matches = np.flatnonzero(np.asarray(neuron_ids, dtype=np.int64) == int(neuron_id))
+    if ava_id is not None:
+        matches = np.flatnonzero(np.asarray(neuron_ids, dtype=np.int64) == int(ava_id))
         if matches.size == 0:
-            raise ValueError(f"--neuron_id not found in ZMQ neuron IDs: {neuron_id}")
+            raise ValueError(f"--ava_id not found in ZMQ neuron IDs: {ava_id}")
         selected_idx = int(matches[0])
     elif neuron_index is not None:
         selected_idx = int(neuron_index)
@@ -652,8 +653,26 @@ def select_naive_policy_parameters(
     finite_trace = selected_trace[np.isfinite(selected_trace)]
     if finite_trace.size == 0:
         raise ValueError(f"Selected neuron index {selected_idx} has no finite values.")
+    trace_mean = float(np.nanmean(selected_trace))
+    trace_std = float(np.nanstd(selected_trace))
+    if not np.isfinite(trace_std) or trace_std <= 0:
+        trace_std = 1.0
 
-    if target_value_arg is None:
+    policy_light_effect_direction = int(selected_effect["light_effect_direction"])
+    if ava_z_threshold_arg is not None:
+        z_threshold = float(ava_z_threshold_arg)
+        target_value = float(trace_mean + z_threshold * trace_std)
+        target_info = {
+            "target_value": float(target_value),
+            "target_mode": "ava_z_threshold",
+            "ava_z_threshold": float(z_threshold),
+            "trace_mean": float(trace_mean),
+            "trace_std": float(trace_std),
+        }
+        policy_light_effect_direction = 1
+        signed_error_threshold = 0.0
+        deadband_arg = 0.0
+    elif target_value_arg is None:
         if selected_idx == int(improvement["neuron_index"]):
             target_value = float(improvement["target_value"])
             target_info = dict(improvement["target"])
@@ -672,9 +691,6 @@ def select_naive_policy_parameters(
             "target_mode": "manual",
         }
 
-    trace_std = float(np.nanstd(selected_trace))
-    if not np.isfinite(trace_std) or trace_std <= 0:
-        trace_std = 1.0
     error_scale = trace_std
 
     if deadband_arg is None:
@@ -695,13 +711,17 @@ def select_naive_policy_parameters(
         "improvement": improvement,
         "selected_effect": selected_effect,
         "selected_improvement": selected_improvement,
-        "selected_idx": int(selected_idx),
-        "selected_neuron_id": int(np.asarray(neuron_ids, dtype=np.int64)[selected_idx]),
+        "ava_index": int(selected_idx),
+        "ava_id": int(np.asarray(neuron_ids, dtype=np.int64)[selected_idx]),
         "target_value": float(target_value),
         "target": target_info,
         "deadband": float(deadband),
         "error_scale": float(error_scale),
         "signed_error_threshold": float(threshold),
+        "policy_light_effect_direction": int(policy_light_effect_direction),
+        "ava_z_threshold": None if ava_z_threshold_arg is None else float(ava_z_threshold_arg),
+        "trace_mean": float(trace_mean),
+        "trace_std": float(trace_std),
     }
 
 
@@ -933,12 +953,13 @@ def run_naive_online_inference(
     denoise_savgol_window: int = 11,
     denoise_savgol_polyorder: int = 3,
     neuron_index: Optional[int] = None,
-    neuron_id: Optional[int] = None,
+    ava_id: Optional[int] = None,
     target_value_arg: Optional[float] = None,
     target_last_k: int = 50,
     deadband_arg: Optional[float] = None,
     deadband_scale: float = DEFAULT_NAIVE_SIGNED_ERROR_THRESHOLD,
     signed_error_threshold: float = DEFAULT_NAIVE_SIGNED_ERROR_THRESHOLD,
+    ava_z_threshold_arg: Optional[float] = None,
     cooldown_steps: int = 0,
     inference_guard_enabled: bool = DEFAULT_TRAIN_CONFIG.inference_guard_enabled,
     inference_duty_window_frames: int = DEFAULT_TRAIN_CONFIG.inference_duty_window_frames,
@@ -973,17 +994,18 @@ def run_naive_online_inference(
         e,
         neuron_ids,
         neuron_index=neuron_index,
-        neuron_id=neuron_id,
+        ava_id=ava_id,
         target_value_arg=target_value_arg,
         target_last_k=int(target_last_k),
         deadband_arg=deadband_arg,
         deadband_scale=float(deadband_scale),
         signed_error_threshold=float(signed_error_threshold),
+        ava_z_threshold_arg=ava_z_threshold_arg,
     )
-    selected_idx = int(policy["selected_idx"])
-    selected_id = int(policy["selected_neuron_id"])
+    ava_index = int(policy["ava_index"])
+    run_ava_id = int(policy["ava_id"])
     selected_effect = policy["selected_effect"]
-    light_effect_direction = int(selected_effect["light_effect_direction"])
+    light_effect_direction = int(policy.get("policy_light_effect_direction", selected_effect["light_effect_direction"]))
     target_value = float(policy["target_value"])
     deadband = float(policy["deadband"])
     error_scale = float(policy["error_scale"])
@@ -991,7 +1013,7 @@ def run_naive_online_inference(
 
     print(
         "[naive-online] selected most-improved neuron: "
-        f"index={selected_idx}, id={selected_id}, "
+        f"ava_index={ava_index}, ava_id={run_ava_id}, "
         f"effect={float(selected_effect['effect_size']):.6f}, "
         f"direction={light_effect_direction}, target={target_value:.6f}, "
         f"signed_error_threshold={signed_error_threshold:.3f}, error_scale={error_scale:.6f}, "
@@ -1046,7 +1068,7 @@ def run_naive_online_inference(
             frames += 1
             source_frame_index = extract_frame_index(msg, frames)
             frame_time_info = extract_frame_time_info(msg, source_frame_index)
-            value = extract_online_neuron_value(msg, selected_id, int(channel_index))
+            value = extract_online_neuron_value(msg, run_ava_id, int(channel_index))
             matched_frames += int(np.isfinite(value))
             raw_action = decide_action_for_value(
                 value=value,
@@ -1074,7 +1096,7 @@ def run_naive_online_inference(
                     "frame_time": frame_time_info["frame_time"],
                     "frame_time_source": frame_time_info["frame_time_source"],
                     "frame_time_fallback": bool(frame_time_info["frame_time_fallback"]),
-                    "selected_neuron_id": int(selected_id),
+                    "ava_id": int(run_ava_id),
                     "selected_value": float(value),
                     "policy_action": int(raw_action),
                     "raw_action": int(guard_input_action),
@@ -1139,8 +1161,8 @@ def run_naive_online_inference(
         elapsed_sec=elapsed_sec,
         interrupted=bool(interrupted),
         extra={
-            "selected_neuron_id": int(selected_id),
-            "selected_neuron_index": int(selected_idx),
+            "ava_id": int(run_ava_id),
+            "ava_index": int(ava_index),
         },
     )
     write_inference_log_jsonl(
@@ -1168,6 +1190,7 @@ def run_naive_online_inference(
         "t_start_utc": float(t_start_utc),
         "t_end_utc": float(t_end_utc),
         "elapsed_sec": elapsed_sec,
+        "ava_id": int(run_ava_id),
         "inference_log": inference_log_metadata,
         "inference_log_path": str(inference_log_path),
         "frames": int(frames),
@@ -1178,6 +1201,7 @@ def run_naive_online_inference(
         "inference_guard": guard_stats,
     }
     summary = {
+        "ava_id": int(run_ava_id),
         "h5_path": h5_path,
         "signal_source": signal_source,
         "channel_index": int(channel_index),
@@ -1191,8 +1215,7 @@ def run_naive_online_inference(
     with open(out_path, "w", encoding="utf-8") as writer:
         json.dump(summary, writer, ensure_ascii=False, indent=2)
     print(f"[naive-online] saved summary: {out_path}")
-    print(f"[naive-online] selected neuron ID: {selected_id}, "
-          f"action1_count={action1_count}, frames={frames}")
+    print(f"[naive-online] ava_id={run_ava_id}, action1_count={action1_count}, frames={frames}")
     return summary
 
 
@@ -1227,7 +1250,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--denoise_savgol_polyorder", type=int, default=defaults.denoise_savgol_polyorder)
 
     ap.add_argument("--neuron_index", type=int, default=None, help="Force selected neuron index; skip auto-search.")
-    ap.add_argument("--neuron_id", type=int, default=None, help="Force selected neuron ID; preferred for ZMQ/online use.")
+    ap.add_argument("--ava_id", type=int, default=None, help="Force AVA neuron ID; preferred for ZMQ/online use.")
     ap.add_argument(
         "--target_value",
         type=float,
@@ -1247,6 +1270,12 @@ def parse_args() -> argparse.Namespace:
         type=float,
         default=None,
         help="Light only when direction * (target - value) / std(selected neuron) exceeds this threshold.",
+    )
+    ap.add_argument(
+        "--ava_z_threshold",
+        type=float,
+        default=None,
+        help="AVA baseline mode: light when selected neuron's training z-score is below this threshold.",
     )
     ap.add_argument(
         "--deadband_scale",
@@ -1297,7 +1326,7 @@ def main() -> None:
         denoise_savgol_window=int(args.denoise_savgol_window),
         denoise_savgol_polyorder=int(args.denoise_savgol_polyorder),
         neuron_index=args.neuron_index,
-        neuron_id=args.neuron_id,
+        ava_id=args.ava_id,
         target_value_arg=args.target_value,
         target_last_k=int(args.target_last_k),
         deadband_arg=args.deadband,
@@ -1307,6 +1336,7 @@ def main() -> None:
             if args.signed_error_threshold is not None
             else float(args.deadband_scale)
         ),
+        ava_z_threshold_arg=args.ava_z_threshold,
         cooldown_steps=int(args.cooldown_steps),
         inference_guard_enabled=bool(args.inference_guard_enabled),
         inference_duty_window_frames=int(args.inference_duty_window_frames),

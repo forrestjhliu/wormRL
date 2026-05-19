@@ -11,11 +11,29 @@ from tqdm import trange
 
 try:
     from .config import TrainConfig, add_train_args, set_seed, train_config_from_args
-    from .data_utils import build_offline_replay, build_states, compute_reward_signal, load_h5, select_target
+    from .data_utils import (
+        build_offline_replay,
+        build_states,
+        compute_neuron_zscore,
+        compute_reward_signal,
+        load_h5,
+        load_offline_neuron_ids,
+        resolve_neuron_column,
+        select_target,
+    )
     from .sac_agent import FastReplay, VectorizedSACEnsemble
 except ImportError:
     from config import TrainConfig, add_train_args, set_seed, train_config_from_args
-    from data_utils import build_offline_replay, build_states, compute_reward_signal, load_h5, select_target
+    from data_utils import (
+        build_offline_replay,
+        build_states,
+        compute_neuron_zscore,
+        compute_reward_signal,
+        load_h5,
+        load_offline_neuron_ids,
+        resolve_neuron_column,
+        select_target,
+    )
     from sac_agent import FastReplay, VectorizedSACEnsemble
 
 try:
@@ -216,7 +234,13 @@ def append_jsonl(path: str, record: dict) -> None:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
-def build_pseudo_reward_eval(states_t: np.ndarray, target: np.ndarray):
+def build_pseudo_reward_eval(
+    states_t: np.ndarray,
+    target: np.ndarray,
+    *,
+    distance_mode: str = "euclidean",
+    distance_state_index: int | None = None,
+):
     """Build a replay-aligned offline evaluation window for policy pseudo reward.
 
     奖励计算统一使用 data_utils.compute_reward_signal()。
@@ -231,6 +255,8 @@ def build_pseudo_reward_eval(states_t: np.ndarray, target: np.ndarray):
         action_mask=None,
         normalize=False,  # 不归一化，保留原始 reward 用于伪奖励评估
         clip=0.0,
+        distance_mode=distance_mode,
+        distance_state_index=distance_state_index,
     )
 
     start = int(stats["start_index"])
@@ -483,9 +509,14 @@ def train_sac_from_arrays(
     e: np.ndarray,
     cfg: TrainConfig,
     *,
+    neuron_ids: np.ndarray | None = None,
     write_config: bool = True,
 ):
     """Train the existing offline SAC pipeline from in-memory activity/action arrays."""
+    if cfg.target_mode == "ava":
+        cfg.distance_mode = "target_neuron"
+        if cfg.ava_id is None:
+            raise ValueError("target_mode=ava requires --ava_id")
     os.makedirs(cfg.out_dir, exist_ok=True)
     if write_config:
         with open(os.path.join(cfg.out_dir, "config.json"), "w", encoding="utf-8") as f:
@@ -505,7 +536,24 @@ def train_sac_from_arrays(
         )
         print(f"[denoise] done, ratio shape={ratio.shape}")
 
-    states, pca = build_states(ratio, pca_dim=cfg.pca_dim, stack_frames=cfg.stack_frames)
+    target_neuron_z = None
+    target_neuron_stats = None
+    distance_state_index = None
+    frame_dim = int(cfg.pca_dim)
+    if cfg.ava_id is not None:
+        if neuron_ids is None:
+            neuron_ids = load_offline_neuron_ids(cfg.h5_path, signal_source=cfg.signal_source)
+        target_neuron_col = resolve_neuron_column(neuron_ids, int(cfg.ava_id))
+        target_neuron_z, target_neuron_stats = compute_neuron_zscore(ratio, target_neuron_col)
+        frame_dim = int(cfg.pca_dim) + 1
+        distance_state_index = int((int(cfg.stack_frames) - 1) * frame_dim)
+
+    states, pca = build_states(
+        ratio,
+        pca_dim=cfg.pca_dim,
+        stack_frames=cfg.stack_frames,
+        extra_frame_feature=target_neuron_z,
+    )
     target = select_target(
         states,
         cfg.target_mode,
@@ -513,6 +561,8 @@ def train_sac_from_arrays(
         cfg.target_file,
         e_t=e,
         post_light_frames=cfg.target_post_light_frames,
+        target_neuron_z=target_neuron_z,
+        target_quantile=cfg.target_quantile,
     )
 
     np.save(os.path.join(cfg.out_dir, "target_state.npy"), target.astype(np.float32))
@@ -520,6 +570,18 @@ def train_sac_from_arrays(
     np.save(os.path.join(cfg.out_dir, "pca_mean.npy"), pca.mean_.astype(np.float32))
     np.save(os.path.join(cfg.out_dir, "pca_explained_variance_ratio.npy"),
             pca.explained_variance_ratio_.astype(np.float32))
+    if target_neuron_stats is not None:
+        target_neuron_stats.update(
+            {
+                "ava_id": int(cfg.ava_id),
+                "target_quantile": float(cfg.target_quantile),
+                "target_value_z": float(target.reshape(-1)[0]),
+                "state_frame_dim": int(frame_dim),
+                "distance_state_index": int(distance_state_index),
+            }
+        )
+        with open(os.path.join(cfg.out_dir, "target_neuron_stats.json"), "w", encoding="utf-8") as f:
+            json.dump(target_neuron_stats, f, ensure_ascii=False, indent=2)
 
     replay, stats = build_offline_replay(
         states,
@@ -529,8 +591,15 @@ def train_sac_from_arrays(
         reward_clip=cfg.reward_clip,
         replay_size=cfg.replay_size,
         action_penalty_lambda=cfg.action_penalty_lambda,
+        distance_mode=cfg.distance_mode,
+        distance_state_index=distance_state_index,
     )
-    pseudo_eval = build_pseudo_reward_eval(states, target)
+    pseudo_eval = build_pseudo_reward_eval(
+        states,
+        target,
+        distance_mode=cfg.distance_mode,
+        distance_state_index=distance_state_index,
+    )
     recorded_actions = (e[pseudo_eval["indices"]] > 0.5).astype(np.float32)
     pseudo_reference = {
         "eval_start": int(pseudo_eval["start_index"]),
@@ -816,7 +885,10 @@ def main():
         print("[device] Use CPU")
 
     ratio, e = load_h5(cfg.h5_path, signal_source=cfg.signal_source)
-    train_sac_from_arrays(ratio, e, cfg)
+    neuron_ids = None
+    if cfg.ava_id is not None:
+        neuron_ids = load_offline_neuron_ids(cfg.h5_path, signal_source=cfg.signal_source)
+    train_sac_from_arrays(ratio, e, cfg, neuron_ids=neuron_ids)
 
 
 if __name__ == "__main__":

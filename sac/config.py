@@ -9,7 +9,8 @@ import torch
 
 
 DEFAULT_TARGET_MODE: str = "post_light_mean"
-TARGET_MODE_CHOICES = (DEFAULT_TARGET_MODE, "mean_last", "from_index", "from_file")
+TARGET_MODE_CHOICES = (DEFAULT_TARGET_MODE, "mean_last", "from_index", "from_file", "ava")
+DISTANCE_MODE_CHOICES = ("euclidean", "target_neuron")
 SIGNAL_SOURCE_CHOICES = ("green", "red", "ratio")
 DEFAULT_SIGNAL_SOURCE = "green"
 RAW_SIGNAL_FIELD = "all_raw_signals"
@@ -70,7 +71,7 @@ class TrainConfig:
 
     reward_on_action_only: bool = True
     reward_clip: float = 5.0
-    action_penalty_lambda: float = 4
+    action_penalty_lambda: float = 0.05
 
     ensemble_n: int = 20
     eval_every: int = 500
@@ -86,6 +87,9 @@ class TrainConfig:
     target_mode: str = DEFAULT_TARGET_MODE
     target_index: Optional[int] = None
     target_file: Optional[str] = None
+    ava_id: Optional[int] = None
+    target_quantile: float = 0.95
+    distance_mode: str = "euclidean"
     target_post_light_frames: int = DEFAULT_TARGET_POST_LIGHT_FRAMES
     analysis_event_before_frames: int = int(3 * fps)
     analysis_event_after_frames: int = int(5 * fps)
@@ -151,6 +155,9 @@ def add_train_args(ap: argparse.ArgumentParser, defaults: Optional[TrainConfig] 
     ap.add_argument("--target_mode", type=str, default=cfg.target_mode, choices=TARGET_MODE_CHOICES)
     ap.add_argument("--target_index", type=int, default=cfg.target_index)
     ap.add_argument("--target_file", type=str, default=cfg.target_file)
+    ap.add_argument("--ava_id", type=int, default=cfg.ava_id)
+    ap.add_argument("--target_quantile", type=float, default=cfg.target_quantile)
+    ap.add_argument("--distance_mode", type=str, default=cfg.distance_mode, choices=DISTANCE_MODE_CHOICES)
     ap.add_argument("--analysis_event_before_frames", type=int, default=cfg.analysis_event_before_frames)
     ap.add_argument("--analysis_event_after_frames", type=int, default=cfg.analysis_event_after_frames)
     ap.add_argument("--denoise_enabled", action=argparse.BooleanOptionalAction, default=cfg.denoise_enabled)
