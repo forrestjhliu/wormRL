@@ -43,7 +43,7 @@ class TrainConfig:
     Edit defaults here to try different training hyperparameters.
     """
 
-    h5_path: str = r"E:\Ikrma\20260518_closedloop_wormRL\realtime_results\post_analyze_20260518_18-54-05\data_loader_saved.h5"
+    h5_path: str = r"E:\Ikrma\20260519_closedloop_wormRL\realtime_results\post_analyze_train_20260519_17-39-46\data_loader_saved.h5"
     signal_source: str = DEFAULT_SIGNAL_SOURCE
     channel_index: int = DEFAULT_CHANNEL_INDEX
     out_dir: str = os.path.join("outputs", "runs_discrete_sac")

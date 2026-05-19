@@ -1156,10 +1156,10 @@ def _run_post_analysis(
 
 if __name__ == "__main__":
     summary = run_online_workflow(
-        h5_path=Path(r"C:\Users\LLLLL\Desktop\Thesis\WormRL\wormrl\data\Raw_Data\20260316_immobile_OptoAct_AWCON\w4\data_loader_saved.h5"),
-        out_dir=Path("outputs/zmq_closed_loop_dummy_sac"),
-        mode="dummy",
-        controller="naive",
+        h5_path=Path(DEFAULT_TRAIN_CONFIG.h5_path),
+        out_dir=Path(r"E:\Ikrma\20260519_closedloop_wormRL\realtime_results\post_analyze_train_20260519_17-39-46"),
+        mode="real",
+        controller="sac",
         zmq_host="127.0.0.1",
         zmq_port=33091,
         signal_source=DEFAULT_TRAIN_CONFIG.signal_source,
