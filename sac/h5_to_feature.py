@@ -321,7 +321,9 @@ def load_ensemble_agents(
     stack_frames = int(cfg["stack_frames"])
     hidden = int(cfg["hidden"])
     target_entropy = float(cfg["target_entropy"])
-    state_dim = int(pca_dim * stack_frames)
+    configured_ava_id = cfg.get("ava_id")
+    state_frame_dim = int(cfg.get("state_frame_dim", pca_dim + (1 if configured_ava_id is not None else 0)))
+    state_dim = int(state_frame_dim * stack_frames)
 
     resolved_num_agents = (
         int(cfg.get("ensemble_n", DEFAULT_TRAIN_CONFIG.ensemble_n))
@@ -367,6 +369,7 @@ def load_ensemble_agents(
 
     meta = {
         "pca_dim": pca_dim,
+        "state_frame_dim": state_frame_dim,
         "stack_frames": stack_frames,
         "state_dim": state_dim,
         "hidden": hidden,
@@ -424,6 +427,9 @@ def make_train_config(
     target_index: Optional[int],
     target_file: Optional[str],
     target_post_light_frames: int,
+    ava_id: Optional[int] = None,
+    target_quantile: float = DEFAULT_TRAIN_CONFIG.target_quantile,
+    distance_mode: str = DEFAULT_TRAIN_CONFIG.distance_mode,
     channel_index: int = DEFAULT_TRAIN_CONFIG.channel_index,
 ) -> TrainConfig:
     return TrainConfig(
@@ -454,6 +460,9 @@ def make_train_config(
         target_mode=str(target_mode),
         target_index=target_index,
         target_file=target_file,
+        ava_id=ava_id,
+        target_quantile=float(target_quantile),
+        distance_mode=str(distance_mode),
         target_post_light_frames=int(target_post_light_frames),
         denoise_enabled=False,
     )

@@ -43,6 +43,47 @@ def to_np(x: np.ndarray) -> np.ndarray:
     return np.asarray(x)
 
 
+def resolve_neuron_column(neuron_ids: np.ndarray, neuron_id: int) -> int:
+    """Map a stable neuron ID to the feature column used by the training matrix."""
+    ids = np.asarray(neuron_ids, dtype=np.int64).reshape(-1)
+    matches = np.flatnonzero(ids == int(neuron_id))
+    if matches.size == 0:
+        raise ValueError(f"ava_id not found in training neuron IDs: {neuron_id}")
+    return int(matches[0])
+
+
+def compute_neuron_zscore(
+    signal_tn: np.ndarray,
+    neuron_col: int,
+    mean: Optional[float] = None,
+    std: Optional[float] = None,
+) -> Tuple[np.ndarray, Dict[str, float]]:
+    """Return one neuron's z-scored trace and the normalization stats."""
+    signal = np.asarray(signal_tn, dtype=np.float32)
+    col = int(neuron_col)
+    if signal.ndim != 2:
+        raise ValueError(f"signal_tn must be 2D, got shape={signal.shape}")
+    if col < 0 or col >= signal.shape[1]:
+        raise ValueError(f"neuron_col out of range: {col}, valid=[0,{signal.shape[1] - 1}]")
+
+    trace = signal[:, col].astype(np.float32)
+    finite = trace[np.isfinite(trace)]
+    if finite.size == 0:
+        raise ValueError(f"target neuron column {col} has no finite values")
+
+    mu = float(np.nanmean(trace)) if mean is None else float(mean)
+    sigma = float(np.nanstd(trace)) if std is None else float(std)
+    if not np.isfinite(sigma) or sigma <= 1e-8:
+        sigma = 1.0
+
+    z = ((trace - mu) / sigma).astype(np.float32)
+    return z, {
+        "target_neuron_col": float(col),
+        "target_neuron_mean": float(mu),
+        "target_neuron_std": float(sigma),
+    }
+
+
 def normalize_signal_source(signal_source: str) -> str:
     """Normalize the H5 signal source used as the neural activity matrix."""
     value = str(signal_source).strip().lower()
@@ -150,7 +191,10 @@ def load_h5(h5_path: str, signal_source: str = DEFAULT_SIGNAL_SOURCE) -> Tuple[n
 
 
 def build_states(
-    ratio_t116: np.ndarray, pca_dim: int = 4, stack_frames: int = int(5 * fps)
+    ratio_t116: np.ndarray,
+    pca_dim: int = 4,
+    stack_frames: int = int(3 * fps),
+    extra_frame_feature: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, PCA]:
     """对单帧 116 维做 PCA，然后堆叠前 stack_frames 帧，得到 20 维状态。"""
     # 单帧 PCA: 116 -> 4
@@ -176,9 +220,18 @@ def build_states(
     z_t4 = pca.fit_transform(ratio_t116)  # (T, 4)
     z_t4[empty_frame_mask] = np.nan
 
+    if extra_frame_feature is not None:
+        extra = np.asarray(extra_frame_feature, dtype=np.float32).reshape(-1, 1)
+        if extra.shape[0] != z_t4.shape[0]:
+            raise ValueError(
+                f"extra_frame_feature length mismatch: {extra.shape[0]} vs {z_t4.shape[0]}"
+            )
+        z_t4 = np.concatenate([extra, z_t4.astype(np.float32)], axis=1)
+
     # 堆叠前 stack_frames 帧：形成 (T, 20)，t<stack_frames-1 用 NaN 占位后续丢弃
     t = z_t4.shape[0]
-    state_dim = pca_dim * stack_frames
+    frame_dim = int(z_t4.shape[1])
+    state_dim = frame_dim * stack_frames
     states = np.full((t, state_dim), np.nan, dtype=np.float32)
     for i in range(stack_frames - 1, t):
         window = z_t4[i - stack_frames + 1 : i + 1].reshape(-1)
@@ -190,6 +243,7 @@ def project_states_with_pca(
     ratio_t116: np.ndarray,
     pca: PCA,
     stack_frames: int = int(5 * fps),
+    extra_frame_feature: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Project new time-major features with an existing PCA, then stack frames."""
     ratio_t116 = np.asarray(ratio_t116, dtype=np.float32)
@@ -210,6 +264,11 @@ def project_states_with_pca(
 
     z_t = pca.transform(ratio_t116).astype(np.float32)
     z_t[empty_frame_mask] = np.nan
+    if extra_frame_feature is not None:
+        extra = np.asarray(extra_frame_feature, dtype=np.float32).reshape(-1, 1)
+        if extra.shape[0] != z_t.shape[0]:
+            raise ValueError(f"extra_frame_feature length mismatch: {extra.shape[0]} vs {z_t.shape[0]}")
+        z_t = np.concatenate([extra, z_t], axis=1)
     t, pca_dim = z_t.shape
     state_dim = pca_dim * int(stack_frames)
     states = np.full((t, state_dim), np.nan, dtype=np.float32)
@@ -258,6 +317,8 @@ def select_target(
     file_path: Optional[str],
     e_t: Optional[np.ndarray] = None,
     post_light_frames: int = DEFAULT_TARGET_POST_LIGHT_FRAMES,
+    target_neuron_z: Optional[np.ndarray] = None,
+    target_quantile: float = 0.95,
 ) -> np.ndarray:
     """根据不同模式选择 20 维目标状态。"""
     states = np.asarray(states_t20, dtype=np.float32)
@@ -305,6 +366,17 @@ def select_target(
         if x.shape[0] != valid.shape[1]:
             raise ValueError(f"target 维度不匹配：期望 {valid.shape[1]}，得到 {x.shape[0]}")
         return x
+    if mode == "ava":
+        if target_neuron_z is None:
+            raise ValueError("mode=ava requires target_neuron_z")
+        z = np.asarray(target_neuron_z, dtype=np.float32).reshape(-1)
+        finite = z[np.isfinite(z)]
+        if finite.size == 0:
+            raise ValueError("mode=ava found no finite target-neuron z values")
+        q = float(target_quantile)
+        if not (0.0 < q < 1.0):
+            raise ValueError(f"target_quantile must be in (0,1), got {q}")
+        return np.asarray([float(np.nanquantile(finite, q))], dtype=np.float32)
     raise ValueError(f"未知 target_mode: {mode}")
 
 
@@ -316,6 +388,8 @@ def compute_reward_signal(
     normalize: bool = False,
     clip: float = 0.0,
     action_penalty_lambda: float = 0.0,
+    distance_mode: str = "euclidean",
+    distance_state_index: Optional[int] = None,
 ) -> Tuple[np.ndarray, Dict[str, float]]:
     """
     统一的距离改进奖励信号计算。
@@ -355,7 +429,21 @@ def compute_reward_signal(
     start = max(first_valid, 0)
 
     # d(t) - d(t+horizon)
-    dist = lambda x: np.linalg.norm(x - target, axis=-1)
+    if distance_mode == "target_neuron":
+        if distance_state_index is None:
+            raise ValueError("distance_mode=target_neuron requires distance_state_index")
+        idx = int(distance_state_index)
+        if idx < 0 or idx >= states.shape[1]:
+            raise ValueError(f"distance_state_index out of range: {idx}, state_dim={states.shape[1]}")
+        target_scalar = float(target.reshape(-1)[0])
+
+        def dist(x: np.ndarray) -> np.ndarray:
+            return np.abs(x[:, idx] - target_scalar)
+
+    elif distance_mode == "euclidean":
+        dist = lambda x: np.linalg.norm(x - target, axis=-1)
+    else:
+        raise ValueError(f"unknown distance_mode: {distance_mode}")
     d_t = dist(states[start:end])
     d_t3 = dist(states[start + horizon : end + horizon])
     r = d_t - d_t3
@@ -396,6 +484,8 @@ def compute_reward_signal(
         "start_index": float(start),
         "end_index_exclusive": float(end),
         "horizon": int(horizon),
+        "distance_mode": str(distance_mode),
+        "distance_state_index": None if distance_state_index is None else int(distance_state_index),
     }
     return r_out, stats
 
@@ -408,6 +498,8 @@ def build_offline_replay(
     reward_clip: float,
     replay_size: int,
     action_penalty_lambda: float = 0.0,
+    distance_mode: str = "euclidean",
+    distance_state_index: Optional[int] = None,
 ) -> Tuple[Replay, Dict[str, float]]:
     """基于离线轨迹构建经验回放，并完成 reward 归一化。"""
     states = states_t20
@@ -425,6 +517,8 @@ def build_offline_replay(
         normalize=True,
         clip=reward_clip if reward_clip > 0 else 0.0,
         action_penalty_lambda=action_penalty_lambda,
+        distance_mode=distance_mode,
+        distance_state_index=distance_state_index,
     )
 
     # 重新获取有效的 start/end（compute_reward_signal 中已计算）
@@ -560,6 +654,9 @@ class OnlineFeatureProjector:
         stack_frames: int,
         channel_index: int = DEFAULT_CHANNEL_INDEX,
         fill_policy: str = "carry",
+        ava_id: Optional[int] = None,
+        target_neuron_mean: Optional[float] = None,
+        target_neuron_std: Optional[float] = None,
         denoise_enabled: bool = False,
         denoise_median_kernel: int = 7,
         denoise_savgol_window: int = 11,
@@ -573,6 +670,13 @@ class OnlineFeatureProjector:
         self.stack_frames = int(stack_frames)
         self.channel_index = int(channel_index)
         self.fill_policy = str(fill_policy)
+        self.ava_id = None if ava_id is None else int(ava_id)
+        self.target_neuron_mean = None if target_neuron_mean is None else float(target_neuron_mean)
+        self.target_neuron_std = None if target_neuron_std is None else float(target_neuron_std)
+        if self.target_neuron_std is not None and (
+            not np.isfinite(self.target_neuron_std) or self.target_neuron_std <= 1e-8
+        ):
+            self.target_neuron_std = 1.0
 
         self.feature_dim = int(self.pca_mean.shape[0])
         if self.offline_neuron_ids.shape[0] != self.feature_dim:
@@ -585,6 +689,11 @@ class OnlineFeatureProjector:
                 "invalid pca_components shape, expected [pca_dim, feature_dim], got "
                 f"{self.pca_components.shape}"
             )
+        self.target_neuron_col = None
+        if self.ava_id is not None:
+            self.target_neuron_col = resolve_neuron_column(self.offline_neuron_ids, self.ava_id)
+            if self.target_neuron_mean is None or self.target_neuron_std is None:
+                raise ValueError("target_neuron_mean/std are required when ava_id is set")
 
         self.last_feature = self.pca_mean.copy()
         self.z_history: Deque[np.ndarray] = deque(maxlen=self.stack_frames)
@@ -637,6 +746,14 @@ class OnlineFeatureProjector:
             savgol_polyorder=self._denoise_poly,
         )
         return denoised  # [n, F], n≥3
+
+    def _project_frame_feature(self, feature: np.ndarray) -> np.ndarray:
+        pca_z = np.matmul(feature - self.pca_mean, self.pca_components.T).astype(np.float32)
+        if self.target_neuron_col is None:
+            return pca_z
+        raw_value = float(feature[int(self.target_neuron_col)])
+        target_z = (raw_value - float(self.target_neuron_mean)) / float(self.target_neuron_std)
+        return np.concatenate([[np.float32(target_z)], pca_z], axis=0).astype(np.float32)
 
     def frame_to_state(self, message: dict) -> Tuple[Optional[np.ndarray], Dict[str, float]]:
         fluorescence = np.asarray(message.get("fluorescence"), dtype=np.float32)
@@ -700,16 +817,14 @@ class OnlineFeatureProjector:
                 self.z_history.clear()
                 for i in range(n_z):
                     idx = denoised_all.shape[0] - n_z + i
-                    z = np.matmul(
-                        denoised_all[idx] - self.pca_mean, self.pca_components.T
-                    ).astype(np.float32)
+                    z = self._project_frame_feature(denoised_all[idx])
                     self.z_history.append(z)
             else:
                 # 缓冲区不足3帧, 未降噪, 直接投影当前帧
-                z = np.matmul(feature - self.pca_mean, self.pca_components.T).astype(np.float32)
+                z = self._project_frame_feature(feature)
                 self.z_history.append(z)
         else:
-            z = np.matmul(feature - self.pca_mean, self.pca_components.T).astype(np.float32)
+            z = self._project_frame_feature(feature)
             self.z_history.append(z)
 
         ready = len(self.z_history) >= self.stack_frames
@@ -723,5 +838,14 @@ class OnlineFeatureProjector:
             "online_neuron_count": float(online_ids.shape[0]),
             "coverage_ratio": coverage_ratio,
             "state_ready": float(1 if ready else 0),
+            "ava_id": None if self.ava_id is None else int(self.ava_id),
+            "target_neuron_value": (
+                None if self.target_neuron_col is None else float(feature[int(self.target_neuron_col)])
+            ),
+            "target_neuron_z": (
+                None
+                if self.target_neuron_col is None
+                else float((feature[int(self.target_neuron_col)] - float(self.target_neuron_mean)) / float(self.target_neuron_std))
+            ),
         }
         return state, stats

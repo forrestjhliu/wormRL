@@ -32,7 +32,7 @@ except ImportError:
 # ============================================================
 
 PCA_DIM_DEFAULT = 6
-STACK_FRAMES_DEFAULT = int(5 * fps)
+STACK_FRAMES_DEFAULT = int(3 * fps)
 LAG_SWEEP_MAX_FRAMES = int(60 * fps)
 EVENT_BEFORE_FRAMES = int(3 * fps)
 EVENT_AFTER_FRAMES = int(5 * fps)

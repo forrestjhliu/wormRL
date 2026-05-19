@@ -22,10 +22,16 @@ try:
     from .h5_to_feature import (
         compute_binary_metrics,
         ensemble_action,
+        extract_frame_index,
         generate_messages_from_h5,
         load_h5_frame_data,
         load_ensemble_agents,
         make_train_config,
+    )
+    from .inference_logging import (
+        build_inference_log_metadata,
+        extract_frame_time_info,
+        write_inference_log_jsonl,
     )
     from .train_sac import resolve_device, train_sac_from_arrays
     from .naive_baseline import (
@@ -41,10 +47,16 @@ except ImportError:
     from h5_to_feature import (
         compute_binary_metrics,
         ensemble_action,
+        extract_frame_index,
         generate_messages_from_h5,
         load_h5_frame_data,
         load_ensemble_agents,
         make_train_config,
+    )
+    from inference_logging import (
+        build_inference_log_metadata,
+        extract_frame_time_info,
+        write_inference_log_jsonl,
     )
     from train_sac import resolve_device, train_sac_from_arrays
     from naive_baseline import (
@@ -68,6 +80,24 @@ except ImportError:
     from utils.path_utils import ensure_parent, resolve_input_path, resolve_output_path
 
 
+def _coerce_ava_id(value: Any) -> Optional[int]:
+    if value is None:
+        return None
+    return int(value)
+
+
+def _extract_summary_ava_id(result: Dict[str, Any], fallback: Optional[int] = None) -> Optional[int]:
+    for value in (result.get("ava_id"), fallback):
+        coerced = _coerce_ava_id(value)
+        if coerced is not None:
+            return coerced
+
+    policy = result.get("policy")
+    if isinstance(policy, dict):
+        return _coerce_ava_id(policy.get("ava_id"))
+    return None
+
+
 # ============================================================
 # 主入口
 # ============================================================
@@ -78,6 +108,7 @@ def run_online_workflow(
     *,
     mode: str = "dummy",
     controller: str = "sac",
+    ava_id: Optional[int] = None,
     zmq_host: str = "127.0.0.1",
     zmq_port: int = 33091,
     # data / split
@@ -108,6 +139,8 @@ def run_online_workflow(
     target_mode: str = DEFAULT_TRAIN_CONFIG.target_mode,
     target_index: Optional[int] = DEFAULT_TRAIN_CONFIG.target_index,
     target_file: Optional[str] = DEFAULT_TRAIN_CONFIG.target_file,
+    target_quantile: float = DEFAULT_TRAIN_CONFIG.target_quantile,
+    distance_mode: str = DEFAULT_TRAIN_CONFIG.distance_mode,
     target_post_light_frames: int = DEFAULT_TRAIN_CONFIG.target_post_light_frames,
     # inference
     action_threshold: float = 0.5,
@@ -127,12 +160,12 @@ def run_online_workflow(
     # naive baseline controller
     naive_duration_sec: float = 300.0,
     naive_neuron_index: Optional[int] = None,
-    naive_neuron_id: Optional[int] = None,
     naive_target_value: Optional[float] = None,
     naive_target_last_k: int = 50,
     naive_deadband: Optional[float] = None,
     naive_deadband_scale: float = DEFAULT_NAIVE_SIGNED_ERROR_THRESHOLD,
     naive_signed_error_threshold: float = DEFAULT_NAIVE_SIGNED_ERROR_THRESHOLD,
+    naive_ava_z_threshold: Optional[float] = None,
     naive_cooldown_steps: int = 0,
     # post-analysis
     analyze_h5: Optional[str] = None,
@@ -165,6 +198,23 @@ def run_online_workflow(
     h5_path = resolve_input_path(h5_path, "h5")
     out_dir = resolve_output_path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    printed_ava_id = False
+    ava_id = _coerce_ava_id(ava_id)
+
+    if controller == "sac" and target_mode == "ava" and ava_id is None:
+        raise ValueError("target_mode=ava requires ava_id; it is saved in summaries as ava_id.")
+
+    configured_ava_id = ava_id
+    if controller == "sac" and configured_ava_id is not None:
+        print(
+            f"[online] ava_id={configured_ava_id} "
+            f"(target_mode={target_mode}, target_quantile={target_quantile}, "
+            f"stack_frames={stack_frames}, action_penalty_lambda={action_penalty_lambda})"
+        )
+        printed_ava_id = True
+    elif controller == "naive" and configured_ava_id is not None:
+        print(f"[online] ava_id={configured_ava_id}")
+        printed_ava_id = True
 
     if controller == "naive" and mode == "real":
         print("[online] Running naive baseline controller; SAC training is skipped.")
@@ -186,14 +236,19 @@ def run_online_workflow(
             denoise_savgol_window=int(denoise_savgol_window),
             denoise_savgol_polyorder=int(denoise_savgol_polyorder),
             neuron_index=naive_neuron_index,
-            neuron_id=naive_neuron_id,
+            ava_id=ava_id,
             target_value_arg=naive_target_value,
             target_last_k=int(naive_target_last_k),
             deadband_arg=naive_deadband,
             deadband_scale=float(naive_deadband_scale),
             signed_error_threshold=float(naive_signed_error_threshold),
+            ava_z_threshold_arg=naive_ava_z_threshold,
             cooldown_steps=int(naive_cooldown_steps),
         )
+        result["ava_id"] = _extract_summary_ava_id(result, configured_ava_id)
+        if result["ava_id"] is not None and not printed_ava_id:
+            print(f"[online] ava_id={result['ava_id']}")
+            printed_ava_id = True
         result["controller"] = "naive"
         result["mode"] = mode
         result["out_dir"] = str(out_dir)
@@ -281,12 +336,13 @@ def run_online_workflow(
             train_light,
             neuron_ids,
             neuron_index=naive_neuron_index,
-            neuron_id=naive_neuron_id,
+            ava_id=ava_id,
             target_value_arg=naive_target_value,
             target_last_k=int(naive_target_last_k),
             deadband_arg=naive_deadband,
             deadband_scale=float(naive_deadband_scale),
             signed_error_threshold=float(naive_signed_error_threshold),
+            ava_z_threshold_arg=naive_ava_z_threshold,
         )
         result = _run_dummy_inference(
             out_dir=out_dir,
@@ -295,6 +351,7 @@ def run_online_workflow(
             agents=[],
             projector=None,
             action_threshold=action_threshold,
+            controller="naive",
             action_fn=_make_naive_action_fn(
                 policy=policy,
                 channel_index=int(channel_index),
@@ -306,10 +363,15 @@ def run_online_workflow(
             inference_guard_enabled=inference_guard_enabled,
             inference_duty_window_frames=inference_duty_window_frames,
             inference_max_duty_cycle=inference_max_duty_cycle,
+            ava_id=policy["ava_id"],
             result_filename=None,
             subscriber_start_delay=0.2,
         )
         result["policy"] = policy
+        result["ava_id"] = _extract_summary_ava_id(result, configured_ava_id)
+        if not printed_ava_id:
+            print(f"[online] ava_id={result['ava_id']}")
+            printed_ava_id = True
         result["controller"] = "naive"
         result["mode"] = mode
         result["out_dir"] = str(out_dir)
@@ -358,11 +420,14 @@ def run_online_workflow(
         target_mode=target_mode,
         target_index=target_index,
         target_file=target_file,
+        ava_id=ava_id,
+        target_quantile=target_quantile,
+        distance_mode=distance_mode,
         target_post_light_frames=target_post_light_frames,
         channel_index=int(channel_index),
     )
     print(f"[online] Training SAC ensemble ({ensemble_n} agents, {updates} steps, device={device})...")
-    train_result = train_sac_from_arrays(train_features, train_light, cfg)
+    train_result = train_sac_from_arrays(train_features, train_light, cfg, neuron_ids=neuron_ids)
     print(f"[online] Training done. Ensemble summary: {json.dumps(train_result['ensemble_summary'], indent=2)}")
 
     # ---- 4. 重载 checkpoint + 构建 OnlineFeatureProjector ----
@@ -376,6 +441,14 @@ def run_online_workflow(
     pca_components = np.load(out_dir / "pca_components.npy").astype(np.float32)
     pca_mean = np.load(out_dir / "pca_mean.npy").astype(np.float32).reshape(-1)
     target_state = np.load(out_dir / "target_state.npy").astype(np.float32).reshape(-1)
+    target_neuron_stats = {}
+    target_neuron_stats_path = out_dir / "target_neuron_stats.json"
+    if target_neuron_stats_path.exists():
+        with target_neuron_stats_path.open("r", encoding="utf-8") as reader:
+            target_neuron_stats = json.load(reader)
+    result_ava_id = _coerce_ava_id(target_neuron_stats.get("ava_id"))
+    if result_ava_id is None:
+        result_ava_id = configured_ava_id
 
     projector = OnlineFeatureProjector(
         offline_neuron_ids=offline_ids,
@@ -384,6 +457,9 @@ def run_online_workflow(
         stack_frames=int(agent_meta["stack_frames"]),
         channel_index=channel_index,
         fill_policy=fill_policy,
+        ava_id=result_ava_id,
+        target_neuron_mean=target_neuron_stats.get("target_neuron_mean"),
+        target_neuron_std=target_neuron_stats.get("target_neuron_std"),
         denoise_enabled=denoise_enabled,
         denoise_median_kernel=denoise_median_kernel,
         denoise_savgol_window=denoise_savgol_window,
@@ -406,9 +482,11 @@ def run_online_workflow(
             inference_duty_window_frames=inference_duty_window_frames,
             inference_max_duty_cycle=inference_max_duty_cycle,
             target_state=target_state,
+            ava_id=result_ava_id,
         )
     else:
         result = _run_real_inference(
+            out_dir=out_dir,
             agents=agents,
             projector=projector,
             action_threshold=action_threshold,
@@ -420,11 +498,13 @@ def run_online_workflow(
             inference_duty_window_frames=inference_duty_window_frames,
             inference_max_duty_cycle=inference_max_duty_cycle,
             target_state=target_state,
+            ava_id=result_ava_id,
         )
 
     result["controller"] = controller
     result["mode"] = mode
     result["out_dir"] = str(out_dir)
+    result["ava_id"] = _extract_summary_ava_id(result, result_ava_id)
     result["training_data"] = frame_data.meta
 
     # 构建时间线摘要
@@ -448,13 +528,16 @@ def run_online_workflow(
     print(f"[online] Result saved to {result_path}")
 
     # ---- 6. 闭环实验后分析 ----
-    _run_post_analysis(
-        out_dir=out_dir,
-        h5_path=h5_path,
-        analyze_h5=analyze_h5,
-        rl_start_frame=analyze_rl_start_frame,
-        signal_source=signal_source,
-    )
+    if target_mode == "ava":
+        print("[online] Post-analysis skipped: target_mode=ava uses a scalar target.")
+    else:
+        _run_post_analysis(
+            out_dir=out_dir,
+            h5_path=h5_path,
+            analyze_h5=analyze_h5,
+            rl_start_frame=analyze_rl_start_frame,
+            signal_source=signal_source,
+        )
 
     return result
 
@@ -525,17 +608,19 @@ def _make_naive_action_fn(
     channel_index: int,
     cooldown_steps: int,
 ):
-    selected_id = int(policy["selected_neuron_id"])
+    policy_ava_id = int(policy["ava_id"])
     selected_effect = policy["selected_effect"]
     target_value = float(policy["target_value"])
     error_scale = float(policy["error_scale"])
     signed_error_threshold = float(policy["signed_error_threshold"])
-    light_effect_direction = int(selected_effect["light_effect_direction"])
+    light_effect_direction = int(policy.get("policy_light_effect_direction", selected_effect["light_effect_direction"]))
+    trace_mean = policy.get("trace_mean")
+    trace_std = policy.get("trace_std")
     cooldown = 0
 
     def action_fn(msg: dict) -> Tuple[int, float, Dict[str, Any]]:
         nonlocal cooldown
-        value = extract_online_neuron_value(msg, selected_id, int(channel_index))
+        value = extract_online_neuron_value(msg, policy_ava_id, int(channel_index))
         raw_action = decide_action_for_value(
             value=value,
             target_value=target_value,
@@ -548,9 +633,14 @@ def _make_naive_action_fn(
             cooldown -= 1
         elif raw_action == 1 and int(cooldown_steps) > 0:
             cooldown = int(cooldown_steps)
+        value_z = None
+        if trace_mean is not None and trace_std is not None and float(trace_std) > 0:
+            value_z = (float(value) - float(trace_mean)) / float(trace_std)
         return int(raw_action), float(raw_action), {
             "coverage_ratio": float(np.isfinite(value)),
             "selected_value": float(value),
+            "target_neuron_value": float(value),
+            "target_neuron_z": None if value_z is None else float(value_z),
         }
 
     return action_fn
@@ -565,6 +655,7 @@ def _run_dummy_inference(
     action_threshold: float,
     zmq_host: str,
     zmq_port: int,
+    controller: str = "sac",
     action_fn: Optional[Any] = None,
     labjack_enabled: bool = False,
     inference_guard_enabled: bool = DEFAULT_TRAIN_CONFIG.inference_guard_enabled,
@@ -573,6 +664,7 @@ def _run_dummy_inference(
     result_filename: Optional[str] = "online_dummy_result.json",
     subscriber_start_delay: float = 1.5,
     target_state: Optional[np.ndarray] = None,
+    ava_id: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Dummy 模式: 将测试集发布到 ZMQ, 同时订阅推理, 对比 ground truth。
 
@@ -610,6 +702,7 @@ def _run_dummy_inference(
         target_state=target_state,
     )
     t_end_utc = time.time()
+    elapsed_sec = float(time.monotonic() - t_start_mono)
 
     publisher_proc.join(timeout=5)
     if publisher_proc.is_alive():
@@ -639,10 +732,46 @@ def _run_dummy_inference(
           f"f1={metrics.get('f1', 'N/A')}")
 
     # 保存
+    controller_name = str(controller).lower()
+    inference_log_path = out_dir / f"{controller_name}_dummy_inference_log.jsonl"
+    result_ava_id = _coerce_ava_id(ava_id)
+    log_extra = None if result_ava_id is None else {"ava_id": result_ava_id}
+    inference_log_metadata = build_inference_log_metadata(
+        controller=controller_name,
+        mode="dummy",
+        frame_records=frame_diagnostics,
+        t_start_utc=float(t_start_utc),
+        t_end_utc=float(t_end_utc),
+        elapsed_sec=elapsed_sec,
+        interrupted=bool(guard_stats.get("interrupted", False)),
+        extra=log_extra,
+    )
+    write_inference_log_jsonl(
+        inference_log_path,
+        metadata=inference_log_metadata,
+        frame_records=frame_diagnostics,
+    )
+    print(f"[dummy] Inference log saved to {inference_log_path}")
+    if int(inference_log_metadata["frame_time_missing_count"]) > 0:
+        print(
+            "[dummy] WARNING: "
+            f"{inference_log_metadata['frame_time_missing_count']} inference frames "
+            "did not include frame_time."
+        )
+    if int(inference_log_metadata["frame_time_fallback_count"]) > 0:
+        print(
+            "[dummy] WARNING: "
+            f"{inference_log_metadata['frame_time_fallback_count']} inference frames "
+            "used frame_index as frame_time fallback."
+        )
+
     result = {
         "t_start_utc": float(t_start_utc),
         "t_end_utc": float(t_end_utc),
-        "elapsed_sec": float(time.monotonic() - t_start_mono),
+        "elapsed_sec": elapsed_sec,
+        "ava_id": result_ava_id,
+        "inference_log": inference_log_metadata,
+        "inference_log_path": str(inference_log_path),
         "predictions": [int(p) for p in predictions],
         "evaluation": metrics,
         "frame_diagnostics": frame_diagnostics,
@@ -662,6 +791,7 @@ def _run_dummy_inference(
 # ============================================================
 
 def _run_real_inference(
+    out_dir: Path,
     agents: List[Any],
     projector: OnlineFeatureProjector,
     action_threshold: float,
@@ -673,6 +803,7 @@ def _run_real_inference(
     inference_duty_window_frames: int = DEFAULT_TRAIN_CONFIG.inference_duty_window_frames,
     inference_max_duty_cycle: float = DEFAULT_TRAIN_CONFIG.inference_max_duty_cycle,
     target_state: Optional[np.ndarray] = None,
+    ava_id: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Real 模式: 订阅外部 ZMQ, 无限循环推理直到 max_frames。"""
     print(f"[real] Connecting to ZMQ PUB at tcp://{zmq_host}:{zmq_port} ...")
@@ -694,11 +825,47 @@ def _run_real_inference(
         target_state=target_state,
     )
     t_end_utc = time.time()
+    elapsed_sec = float(time.monotonic() - t_start_mono)
+
+    inference_log_path = out_dir / "sac_inference_log.jsonl"
+    result_ava_id = _coerce_ava_id(ava_id)
+    log_extra = None if result_ava_id is None else {"ava_id": result_ava_id}
+    inference_log_metadata = build_inference_log_metadata(
+        controller="sac",
+        mode="real",
+        frame_records=frame_diagnostics,
+        t_start_utc=float(t_start_utc),
+        t_end_utc=float(t_end_utc),
+        elapsed_sec=elapsed_sec,
+        interrupted=bool(guard_stats.get("interrupted", False)),
+        extra=log_extra,
+    )
+    write_inference_log_jsonl(
+        inference_log_path,
+        metadata=inference_log_metadata,
+        frame_records=frame_diagnostics,
+    )
+    print(f"[real] Inference log saved to {inference_log_path}")
+    if int(inference_log_metadata["frame_time_missing_count"]) > 0:
+        print(
+            "[real] WARNING: "
+            f"{inference_log_metadata['frame_time_missing_count']} inference frames "
+            "did not include frame_time."
+        )
+    if int(inference_log_metadata["frame_time_fallback_count"]) > 0:
+        print(
+            "[real] WARNING: "
+            f"{inference_log_metadata['frame_time_fallback_count']} inference frames "
+            "used frame_index as frame_time fallback."
+        )
 
     return {
         "t_start_utc": float(t_start_utc),
         "t_end_utc": float(t_end_utc),
-        "elapsed_sec": float(time.monotonic() - t_start_mono),
+        "elapsed_sec": elapsed_sec,
+        "ava_id": result_ava_id,
+        "inference_log": inference_log_metadata,
+        "inference_log_path": str(inference_log_path),
         "num_actions": len(actions),
         "action1_count": int(sum(1 for a in actions if a == 1)),
         "actions": actions,
@@ -812,6 +979,7 @@ def _subscribe_and_infer(
     target = None if target_state is None else np.asarray(target_state, dtype=np.float32).reshape(-1)
     frame_count = 0
     state_ready_count = 0
+    interrupted = False
 
     print(f"[subscriber] Listening on tcp://{zmq_host}:{zmq_port} ...")
     print(f"[subscriber] inference guard: {json.dumps(action_guard.summary(), ensure_ascii=False)}")
@@ -834,6 +1002,8 @@ def _subscribe_and_infer(
                 continue
 
             frame_count += 1
+            source_frame_index = extract_frame_index(msg, frame_count)
+            frame_time_info = extract_frame_time_info(msg, source_frame_index)
             state = None
             if action_fn is None:
                 if projector is None:
@@ -853,6 +1023,10 @@ def _subscribe_and_infer(
             action, block_reason = action_guard.filter(raw_action, frame_count)
             state_norm = None
             distance_to_target = None
+            target_neuron_distance = None
+            target_neuron_z = stats.get("target_neuron_z")
+            if target is not None and target.shape[0] == 1 and target_neuron_z is not None:
+                target_neuron_distance = float(abs(float(target_neuron_z) - float(target[0])))
             if state is not None:
                 state_arr = np.asarray(state, dtype=np.float32).reshape(-1)
                 if np.isfinite(state_arr).all():
@@ -865,13 +1039,25 @@ def _subscribe_and_infer(
             frame_diagnostics.append(
                 {
                     "frame": int(frame_count),
+                    "source_frame_index": int(source_frame_index),
+                    "frame_time": frame_time_info["frame_time"],
+                    "frame_time_source": frame_time_info["frame_time_source"],
+                    "frame_time_fallback": bool(frame_time_info["frame_time_fallback"]),
                     "raw_action": int(raw_action),
                     "action": int(action),
                     "p_action1": float(p_action1),
                     "coverage_ratio": float(stats.get("coverage_ratio", 0.0)),
+                    "selected_value": (
+                        None if stats.get("selected_value") is None else float(stats.get("selected_value"))
+                    ),
                     "state_ready": bool(state is not None),
                     "state_norm": state_norm,
                     "distance_to_target": distance_to_target,
+                    "target_neuron_value": (
+                        None if stats.get("target_neuron_value") is None else float(stats.get("target_neuron_value"))
+                    ),
+                    "target_neuron_z": None if target_neuron_z is None else float(target_neuron_z),
+                    "target_neuron_distance": target_neuron_distance,
                     "block_reason": block_reason,
                 }
             )
@@ -900,6 +1086,7 @@ def _subscribe_and_infer(
                     f"action1_ratio={sum(1 for a in actions if a == 1) / max(1, len(actions)):.3f}")
 
     except KeyboardInterrupt:
+        interrupted = True
         print(f"[subscriber] Interrupted after {frame_count} frames. Stopping.")
     finally:
         sock.close()
@@ -915,6 +1102,7 @@ def _subscribe_and_infer(
             "final_action1_count": int(sum(1 for a in actions if a == 1)),
             "raw_action1_ratio": float(sum(1 for a in raw_actions if a == 1) / max(1, len(raw_actions))),
             "final_action1_ratio": float(sum(1 for a in actions if a == 1) / max(1, len(actions))),
+            "interrupted": bool(interrupted),
         }
     )
     _finalize_frame_diagnostics(frame_diagnostics, horizon=3)
@@ -977,10 +1165,11 @@ if __name__ == "__main__":
         signal_source=DEFAULT_TRAIN_CONFIG.signal_source,
         channel_index=DEFAULT_TRAIN_CONFIG.channel_index,
         max_frames=0,
-        labjack_enabled=True,
+        labjack_enabled = True,
         updates=DEFAULT_TRAIN_CONFIG.updates,
         ensemble_n=DEFAULT_TRAIN_CONFIG.ensemble_n,
         device=DEFAULT_TRAIN_CONFIG.device,
         analyze_h5=None,
+        ava_id=47,
     )
     print(f"Done. Summary keys: {sorted(summary.keys())}")

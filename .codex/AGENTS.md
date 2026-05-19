@@ -99,3 +99,21 @@ run_online_workflow(
 - `pca_dim * stack_frames` is the state dimension; current defaults are 10 and 3.
 - Be cautious when changing `zmq_closed_loop.py`, especially LabJack output behavior.
 - Prefer small, targeted changes and run the smoke checks when shared loading/training code changes.
+
+## CBMI ZMQ Contract
+
+CBMI's live viewer is the reference for microscope ZMQ message shape. The local checkout path is machine-specific; keep it in `.codex/local_cbmi_path.md`, which is ignored by git.
+
+CBMI publishes Python objects over ZMQ and subscribers use `recv_pyobj()`. WormRL should expect each valid message to be a `dict` with:
+
+- `fluorescence`: NumPy-like array shaped `[neurons, channels]`; CBMI expects at least three channels.
+- `neuron_pred_ids`: NumPy-like 1D neuron IDs aligned row-for-row with `fluorescence`.
+- `volume_name`: optional string; trailing digits are a frame-index fallback.
+- frame index keys, checked in order: `frame_index`, `frame_idx`, `volume_index`, `volume_number`, trailing digits from `volume_name`, then local fallback index.
+- frame time keys, checked in order: `frame_time`, `time_point`, `time`, `timestamp`, `send_timestamp`; `timestamp` and `send_timestamp` values above `1e12` are milliseconds and must be divided by 1000. If no time field exists, CBMI falls back to `frame_index`.
+
+Keep online inference compatible with this contract:
+
+- `sac.h5_to_feature.extract_frame_index()` should stay aligned with CBMI frame-index priority.
+- `sac.inference_logging.extract_frame_time_info()` should stay aligned with CBMI frame-time priority and record whether fallback was used.
+- SAC and naive inference JSONL logs should preserve `frame_time`, `frame_time_source`, `frame_time_fallback`, `source_frame_index`, `p_action1`, `raw_action`, and guarded `action` where available.

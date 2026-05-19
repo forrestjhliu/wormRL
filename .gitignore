@@ -218,6 +218,9 @@ utils/CBMI_testset_utils/backup
 utils/infer_post_utils/back_up
 
 debug_utils/
+
+# Machine-local Codex notes. Do not commit workstation-specific external paths.
+.codex/local_cbmi_path.md
 # End of https://www.toptal.com/developers/gitignore/api/python# pixi environments
 .pixi/*
 !.pixi/config.toml
