@@ -7,9 +7,9 @@ import h5py
 import numpy as np
 
 try:
-    from .config import DEFAULT_SIGNAL_SOURCE, RAW_SIGNAL_FIELD
+    from .config import DEFAULT_SIGNAL_SOURCE, RAW_SIGNAL_FIELD, fps
 except ImportError:
-    from config import DEFAULT_SIGNAL_SOURCE, RAW_SIGNAL_FIELD
+    from config import DEFAULT_SIGNAL_SOURCE, RAW_SIGNAL_FIELD, fps
 
 try:
     import zmq
@@ -203,7 +203,7 @@ def generate_virtual_zmq(
     publish: bool = False,
     bind_host: str = "127.0.0.1",
     bind_port: int = 33091,
-    interval_ms: float = 33.3,
+    interval_ms: float = 1000.0 / fps,
     loop: bool = False,
 ) -> List[dict]:
     """

@@ -113,7 +113,7 @@ def run_online_workflow(
     action_threshold: float = 0.5,
     checkpoint_subdir: str = "checkpoints",
     fill_policy: str = "carry",
-    channel_index: int = 1,
+    channel_index: int = DEFAULT_TRAIN_CONFIG.channel_index,
     denoise_enabled: bool = DEFAULT_TRAIN_CONFIG.denoise_enabled,
     denoise_median_kernel: int = DEFAULT_TRAIN_CONFIG.denoise_median_kernel,
     denoise_savgol_window: int = DEFAULT_TRAIN_CONFIG.denoise_savgol_window,
@@ -359,6 +359,7 @@ def run_online_workflow(
         target_index=target_index,
         target_file=target_file,
         target_post_light_frames=target_post_light_frames,
+        channel_index=int(channel_index),
     )
     print(f"[online] Training SAC ensemble ({ensemble_n} agents, {updates} steps, device={device})...")
     train_result = train_sac_from_arrays(train_features, train_light, cfg)
@@ -721,7 +722,7 @@ def _publish_zmq_process(messages: List[dict], host: str, port: int) -> None:
         sock.send_pyobj(msg)
         if i % 100 == 0:
             print(f"[publisher] sent {i + 1}/{len(messages)}")
-        time.sleep(0.033)  # ~30 FPS
+        time.sleep(1.0 / DEFAULT_TRAIN_CONFIG.fps)
 
     # 发送结束信号
     sock.send_pyobj(None)
@@ -795,7 +796,7 @@ def _subscribe_and_infer(
 
     # 为期望帧数估算超时; 无限模式使用阻塞接收
     if expected_frames:
-        timeout_ms = int(expected_frames * 40 + timeout_extra_sec * 1000)
+        timeout_ms = int(expected_frames * (1000.0 / DEFAULT_TRAIN_CONFIG.fps) + timeout_extra_sec * 1000)
         sock.setsockopt(zmq.RCVTIMEO, timeout_ms)
     else:
         sock.setsockopt(zmq.RCVTIMEO, -1)
@@ -878,10 +879,13 @@ def _subscribe_and_infer(
             # LabJack 输出: 每个 action=1 独立发送指令
             if labjack_sender is not None and action == 1:
                 labjack_sender.send_operations([
-                    labjack_sender.make_operation(1000, [0, 0, 0, 0, 0, 0, 0, 1]),
+                    labjack_sender.make_operation(DEFAULT_TRAIN_CONFIG.light_pulse_ms, [0, 0, 0, 0, 0, 0, 0, 1]),
                     labjack_sender.make_operation(0, [0, 0, 0, 0, 0, 0, 0, 0]),
                 ])
-                print(f"[subscriber] frame={frame_count:5d}  >>> LIGHT ON (channel 7, 1000ms) <<<")
+                print(
+                    f"[subscriber] frame={frame_count:5d}  "
+                    f">>> LIGHT ON (channel 7, {DEFAULT_TRAIN_CONFIG.light_pulse_ms}ms) <<<"
+                )
 
             if verbose and (state is not None or action_fn is not None):
                 guard_suffix = f"  blocked={block_reason}" if block_reason else ""
@@ -971,7 +975,7 @@ if __name__ == "__main__":
         zmq_host="127.0.0.1",
         zmq_port=33091,
         signal_source=DEFAULT_TRAIN_CONFIG.signal_source,
-        channel_index=1,
+        channel_index=DEFAULT_TRAIN_CONFIG.channel_index,
         max_frames=0,
         labjack_enabled=True,
         updates=DEFAULT_TRAIN_CONFIG.updates,

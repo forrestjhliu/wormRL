@@ -130,7 +130,7 @@ def run_mainline_split(
     fill_missing: str = "nan",
     limit_frames: int = 0,
     split_ratio: float = 0.70,
-    channel_index: int = 0,
+    channel_index: int = DEFAULT_TRAIN_CONFIG.channel_index,
     output_csv: Optional[Path] = None,
     output_summary_json: Optional[Path] = None,
     output_validation_html: Optional[Path] = None,
@@ -259,6 +259,7 @@ def run_mainline_split(
         target_index=target_index,
         target_file=target_file,
         target_post_light_frames=target_post_light_frames,
+        channel_index=int(channel_index),
     )
     train_result = train_sac_from_arrays(features[:split_idx], light[:split_idx], train_cfg)
     ensemble = train_result["ensemble"]

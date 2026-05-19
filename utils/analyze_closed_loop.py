@@ -49,12 +49,12 @@ _NAIVE_BASELINE_END_TIME = 3650
 # Analysis-specific constants (not in TrainConfig)
 _SIGNAL_FIELD = "smoothed_signals"
 _MODEL_SIGNAL_FIELD = "all_raw_signals"
-_REWARD_HORIZON = 3
-_DIST_ROLLING_WINDOW = 25
+_REWARD_HORIZON = int(3 * _train_cfg.fps)
+_DIST_ROLLING_WINDOW = int(25 * _train_cfg.fps)
 _EVENT_BEFORE_FRAMES = int(_train_cfg.analysis_event_before_frames)
 _EVENT_AFTER_FRAMES = int(_train_cfg.analysis_event_after_frames)
-_LAG_SWEEP_MAX_FRAMES = 60
-_LIGHT_END_PC_WINDOW = 30
+_LAG_SWEEP_MAX_FRAMES = int(60 * _train_cfg.fps)
+_LIGHT_END_PC_WINDOW = int(30 * _train_cfg.fps)
 
 PC_COLORS = ("#2563eb", "#dc2626", "#16a34a", "#7c3aed", "#f59e0b", "#0891b2")
 PHASE_LABELS = {
@@ -440,14 +440,14 @@ def choose_post_light_mean_target(
     train_states: np.ndarray,
     train_light: np.ndarray,
 ) -> tuple[np.ndarray, dict[str, Any]]:
-    target_post_light_frames = 3  # Current analysis version uses legacy 1..3; comment out when using data_utils target mode.
+    target_post_light_frames = int(3 * _train_cfg.fps)  # Current analysis version uses legacy 1..N; comment out when using data_utils target mode.
     limit = min(train_states.shape[0], train_light.shape[0], train_times.shape[0])
     states = train_states[:limit]
     light = train_light[:limit]
     valid_mask = np.isfinite(states).all(axis=1)
 
     # Keep the legacy analysis target behavior for this version.
-    # This ignores config.py target_post_light_* and uses local offsets 1..3.
+    # This ignores config.py target_post_light_* and uses local offsets 1..N.
     # TODO: replace this local target selection with sac.data_utils.select_target()
     # so training and analysis share the same target_mode implementation.
     light_idx = np.flatnonzero(light > 0.5)
@@ -1332,7 +1332,7 @@ def build_summary(
             "Naive positive improvement ratio is the fraction of naive baseline events with Delta_i > 0.",
             "Training data is the first training_frames frames of the same full-flow H5 file.",
             "When model artifacts are available, PCA and target are loaded from the training run; "
-            "otherwise the local legacy target uses valid stacked states 1..3 frames after training light-on frames.",
+            f"otherwise the local legacy target uses valid stacked states 1..{int(3 * _train_cfg.fps)} frames after training light-on frames.",
         ],
     }
 

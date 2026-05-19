@@ -773,7 +773,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--out-root", type=Path, default=DEFAULT_OUT_ROOT)
     parser.add_argument("--workflow", default="train_sac", choices=WORKFLOW_CHOICES)
     parser.add_argument("--split-ratio", type=float, default=0.70)
-    parser.add_argument("--channel-index", type=int, default=0)
+    parser.add_argument("--channel-index", type=int, default=defaults.channel_index)
     parser.add_argument("--signal-field", default=RAW_SIGNAL_FIELD, choices=SIGNAL_FIELD_CHOICES)
     parser.add_argument("--output-channel-sources", default=None)
     parser.add_argument("--fill-missing", default="nan", choices=("nan", "zero", "ffill"))

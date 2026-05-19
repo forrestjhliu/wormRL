@@ -14,10 +14,14 @@ SIGNAL_SOURCE_CHOICES = ("green", "red", "ratio")
 DEFAULT_SIGNAL_SOURCE = "green"
 RAW_SIGNAL_FIELD = "all_raw_signals"
 SIGNAL_FIELD_CHOICES = (RAW_SIGNAL_FIELD,)
+DEFAULT_CHANNEL_INDEX: int = 1
+
+fps: float = 5.0
+
 # post_light_mean averages frames at offsets relative to each light event end.
 # 0 = the final light-on frame; 1 = the first frame after the light turns off.
-DEFAULT_TARGET_POST_LIGHT_FRAME_START: int = 6
-DEFAULT_TARGET_POST_LIGHT_FRAME_END: int = 12
+DEFAULT_TARGET_POST_LIGHT_FRAME_START: int = int(6 * fps)
+DEFAULT_TARGET_POST_LIGHT_FRAME_END: int = int(12 * fps)
 # Legacy alias: old code used 1..DEFAULT_TARGET_POST_LIGHT_FRAMES.
 DEFAULT_TARGET_POST_LIGHT_FRAMES: int = DEFAULT_TARGET_POST_LIGHT_FRAME_END
 
@@ -40,14 +44,16 @@ class TrainConfig:
 
     h5_path: str = r"E:\Ikrma\20260518_closedloop_wormRL\realtime_results\post_analyze_20260518_18-54-05\data_loader_saved.h5"
     signal_source: str = DEFAULT_SIGNAL_SOURCE
+    channel_index: int = DEFAULT_CHANNEL_INDEX
     out_dir: str = os.path.join("outputs", "runs_discrete_sac")
     device: str = "auto"
     seed: int = 0
+    fps: float = fps
 
     pca_dim: int = 10
-    stack_frames: int = 3
+    stack_frames: int = int(3 * fps)
 
-    gamma: float = 0.99
+    gamma: float = 0.99 ** (1 / fps)
     tau: float = 0.005
     batch_size: int = 128
     updates: int = 16000
@@ -81,16 +87,17 @@ class TrainConfig:
     target_index: Optional[int] = None
     target_file: Optional[str] = None
     target_post_light_frames: int = DEFAULT_TARGET_POST_LIGHT_FRAMES
-    analysis_event_before_frames: int = 3
-    analysis_event_after_frames: int = 5
+    analysis_event_before_frames: int = int(3 * fps)
+    analysis_event_after_frames: int = int(5 * fps)
 
     denoise_enabled: bool = False
-    denoise_median_kernel: int = 7
-    denoise_savgol_window: int = 11
+    denoise_median_kernel: int = int(7 * fps)
+    denoise_savgol_window: int = int(11 * fps)
     denoise_savgol_polyorder: int = 3
 
     inference_guard_enabled: bool = True
-    inference_duty_window_frames: int = 60
+    light_pulse_ms: int = int(1000 / fps)
+    inference_duty_window_frames: int = int(60 * fps)
     inference_max_duty_cycle: float = 1.0
 
 

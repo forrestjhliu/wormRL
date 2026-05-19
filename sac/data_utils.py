@@ -9,17 +9,21 @@ from sklearn.decomposition import PCA
 try:
     from .config import (
         DEFAULT_SIGNAL_SOURCE,
+        DEFAULT_CHANNEL_INDEX,
         DEFAULT_TARGET_POST_LIGHT_FRAME_START,
         DEFAULT_TARGET_POST_LIGHT_FRAMES,
         SIGNAL_SOURCE_CHOICES,
+        fps,
     )
     from .sac_agent import Replay
 except ImportError:
     from config import (
         DEFAULT_SIGNAL_SOURCE,
+        DEFAULT_CHANNEL_INDEX,
         DEFAULT_TARGET_POST_LIGHT_FRAME_START,
         DEFAULT_TARGET_POST_LIGHT_FRAMES,
         SIGNAL_SOURCE_CHOICES,
+        fps,
     )
     from sac_agent import Replay
 
@@ -33,7 +37,7 @@ except ImportError:
         _sys.path.insert(0, _project_root)
     from utils.filter import batch_denoise_median_sg
 
-DEFAULT_REWARD_HORIZON = 3
+DEFAULT_REWARD_HORIZON = int(3 * fps)
 
 def to_np(x: np.ndarray) -> np.ndarray:
     return np.asarray(x)
@@ -146,11 +150,12 @@ def load_h5(h5_path: str, signal_source: str = DEFAULT_SIGNAL_SOURCE) -> Tuple[n
 
 
 def build_states(
-    ratio_t116: np.ndarray, pca_dim: int = 4, stack_frames: int = 5
+    ratio_t116: np.ndarray, pca_dim: int = 4, stack_frames: int = int(5 * fps)
 ) -> Tuple[np.ndarray, PCA]:
     """对单帧 116 维做 PCA，然后堆叠前 stack_frames 帧，得到 20 维状态。"""
     # 单帧 PCA: 116 -> 4
     ratio_t116 = np.asarray(ratio_t116, dtype=np.float32)
+    empty_frame_mask = ~np.isfinite(ratio_t116).any(axis=1)
     bad_mask = ~np.isfinite(ratio_t116)
     bad_count = int(bad_mask.sum())
     if bad_count > 0:
@@ -169,6 +174,7 @@ def build_states(
 
     pca = PCA(n_components=pca_dim, random_state=0)
     z_t4 = pca.fit_transform(ratio_t116)  # (T, 4)
+    z_t4[empty_frame_mask] = np.nan
 
     # 堆叠前 stack_frames 帧：形成 (T, 20)，t<stack_frames-1 用 NaN 占位后续丢弃
     t = z_t4.shape[0]
@@ -183,7 +189,7 @@ def build_states(
 def project_states_with_pca(
     ratio_t116: np.ndarray,
     pca: PCA,
-    stack_frames: int = 5,
+    stack_frames: int = int(5 * fps),
 ) -> np.ndarray:
     """Project new time-major features with an existing PCA, then stack frames."""
     ratio_t116 = np.asarray(ratio_t116, dtype=np.float32)
@@ -194,6 +200,7 @@ def project_states_with_pca(
     if ratio_t116.shape[1] != pca_mean.shape[0]:
         raise ValueError(f"PCA feature dim mismatch: ratio={ratio_t116.shape[1]}, pca={pca_mean.shape[0]}")
 
+    empty_frame_mask = ~np.isfinite(ratio_t116).any(axis=1)
     bad_mask = ~np.isfinite(ratio_t116)
     if bool(bad_mask.any()):
         x = ratio_t116.copy()
@@ -202,6 +209,7 @@ def project_states_with_pca(
         ratio_t116 = np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
 
     z_t = pca.transform(ratio_t116).astype(np.float32)
+    z_t[empty_frame_mask] = np.nan
     t, pca_dim = z_t.shape
     state_dim = pca_dim * int(stack_frames)
     states = np.full((t, state_dim), np.nan, dtype=np.float32)
@@ -426,11 +434,20 @@ def build_offline_replay(
 
     # 用原始未归一化的奖励（r_norm 已是归一化后的）构建 buffer
     buf = Replay(replay_size, state_dim)
+    added = 0
+    dropped = 0
     for i in range(n):
         si = states[start + i]
         spi = states[start + i + 1]
+        if not (np.isfinite(si).all() and np.isfinite(spi).all() and np.isfinite(r_norm[i])):
+            dropped += 1
+            continue
         ai = int(a_full[start + i] > 0.5)
         buf.add(si, ai, float(r_norm[i]), spi, False)
+        added += 1
+
+    stats["replay_transitions"] = float(added)
+    stats["dropped_missing_replay_transitions"] = float(dropped)
 
     return buf, stats
 
@@ -541,7 +558,7 @@ class OnlineFeatureProjector:
         pca_components: np.ndarray,
         pca_mean: np.ndarray,
         stack_frames: int,
-        channel_index: int = 0,
+        channel_index: int = DEFAULT_CHANNEL_INDEX,
         fill_policy: str = "carry",
         denoise_enabled: bool = False,
         denoise_median_kernel: int = 7,
@@ -624,6 +641,14 @@ class OnlineFeatureProjector:
     def frame_to_state(self, message: dict) -> Tuple[Optional[np.ndarray], Dict[str, float]]:
         fluorescence = np.asarray(message.get("fluorescence"), dtype=np.float32)
         online_ids = np.asarray(message.get("neuron_pred_ids", []), dtype=np.float64).reshape(-1)
+        if fluorescence.size == 0 or online_ids.size == 0:
+            return None, {
+                "matched_offline_neurons": 0.0,
+                "offline_neuron_count": float(self.feature_dim),
+                "online_neuron_count": float(online_ids.shape[0]),
+                "coverage_ratio": 0.0,
+                "state_ready": 0.0,
+            }
         if fluorescence.ndim < 2:
             raise ValueError(f"unexpected fluorescence shape: {fluorescence.shape}")
         if self.channel_index < 0 or self.channel_index >= fluorescence.shape[1]:
@@ -651,6 +676,17 @@ class OnlineFeatureProjector:
             if np.isfinite(value):
                 feature[col_idx] = value
                 matched += 1
+
+        coverage_ratio = float(matched / max(1, self.feature_dim))
+        if matched == 0:
+            stats = {
+                "matched_offline_neurons": 0.0,
+                "offline_neuron_count": float(self.feature_dim),
+                "online_neuron_count": float(online_ids.shape[0]),
+                "coverage_ratio": coverage_ratio,
+                "state_ready": 0.0,
+            }
+            return None, stats
 
         feature = self._fill_missing(feature)
         self.last_feature = feature
@@ -685,7 +721,7 @@ class OnlineFeatureProjector:
             "matched_offline_neurons": float(matched),
             "offline_neuron_count": float(self.feature_dim),
             "online_neuron_count": float(online_ids.shape[0]),
-            "coverage_ratio": float(matched / max(1, self.feature_dim)),
+            "coverage_ratio": coverage_ratio,
             "state_ready": float(1 if ready else 0),
         }
         return state, stats

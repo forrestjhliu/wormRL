@@ -23,21 +23,21 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
 try:
-    from .config import RAW_SIGNAL_FIELD, SIGNAL_FIELD_CHOICES
+    from .config import RAW_SIGNAL_FIELD, SIGNAL_FIELD_CHOICES, fps
 except ImportError:
-    from config import RAW_SIGNAL_FIELD, SIGNAL_FIELD_CHOICES
+    from config import RAW_SIGNAL_FIELD, SIGNAL_FIELD_CHOICES, fps
 
 # ============================================================
 # Constants
 # ============================================================
 
 PCA_DIM_DEFAULT = 6
-STACK_FRAMES_DEFAULT = 5
-LAG_SWEEP_MAX_FRAMES = 60
-EVENT_BEFORE_FRAMES = 3
-EVENT_AFTER_FRAMES = 5
-REWARD_HORIZON = 3
-DIST_ROLLING_WINDOW = 25
+STACK_FRAMES_DEFAULT = int(5 * fps)
+LAG_SWEEP_MAX_FRAMES = int(60 * fps)
+EVENT_BEFORE_FRAMES = int(3 * fps)
+EVENT_AFTER_FRAMES = int(5 * fps)
+REWARD_HORIZON = int(3 * fps)
+DIST_ROLLING_WINDOW = int(25 * fps)
 PC_COLORS = ("#2563eb", "#dc2626", "#16a34a", "#7c3aed", "#f59e0b", "#0891b2")
 
 
@@ -438,7 +438,7 @@ def build_html(
     ), row=2, col=1)
     fig.add_trace(go.Scatter(
         x=times, y=dist_ma, mode="lines",
-        line={"color": "#0f172a", "width": 2.2}, name="rolling mean (25)",
+        line={"color": "#0f172a", "width": 2.2}, name=f"rolling mean ({DIST_ROLLING_WINDOW})",
         hovertemplate="frame=%{x:.0f}<br>rolling distance=%{y:.4f}<extra></extra>",
     ), row=2, col=1)
 
@@ -581,9 +581,10 @@ def build_summary(
         "rl_mean": float(np.mean(rl_dist_finite)) if rl_dist_finite.size else float("nan"),
         "rl_min": float(np.min(rl_dist_finite)) if rl_dist_finite.size else float("nan"),
     }
-    if rl_dist_finite.size >= 50:
-        dist_summary["rl_start_window_mean"] = float(np.mean(rl_dist_finite[:50]))
-        dist_summary["rl_end_window_mean"] = float(np.mean(rl_dist_finite[-50:]))
+    rl_summary_window = int(50 * fps)
+    if rl_dist_finite.size >= rl_summary_window:
+        dist_summary["rl_start_window_mean"] = float(np.mean(rl_dist_finite[:rl_summary_window]))
+        dist_summary["rl_end_window_mean"] = float(np.mean(rl_dist_finite[-rl_summary_window:]))
         dist_summary["rl_start_to_end_improvement"] = (
             dist_summary["rl_start_window_mean"] - dist_summary["rl_end_window_mean"]
         )

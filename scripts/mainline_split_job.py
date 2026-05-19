@@ -29,7 +29,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--fill_missing", default="nan", choices=("nan", "zero", "ffill"))
     parser.add_argument("--limit_frames", type=int, default=0)
     parser.add_argument("--split_ratio", type=float, default=0.70)
-    parser.add_argument("--channel_index", type=int, default=0)
+    parser.add_argument("--channel_index", type=int, default=cfg.channel_index)
     parser.add_argument("--action_threshold", type=float, default=0.5)
 
     parser.add_argument("--device", default=cfg.device)

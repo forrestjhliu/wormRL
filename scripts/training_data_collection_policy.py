@@ -15,27 +15,33 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Optional
 
 import numpy as np
 
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from sac.config import fps
+
 
 @dataclass(frozen=True)
 class TrainingLightPolicyConfig:
     """Configuration for jittered exploratory light pulses.
 
-    Defaults are frame-based and chosen for a long collection block:
+    Defaults are frame-based and scaled by sac.config.fps:
     after an initial no-light adaptation period, emit short pulses every
-    35-70 frames. If one frame is roughly one second, this gives about
-    30-40 pulses in a 35 minute training block.
+    35-70 seconds worth of frames.
     """
 
-    adaptation_frames: int = 180
-    pulse_width_frames: int = 5
-    min_off_frames: int = 35
-    max_off_frames: int = 70
+    adaptation_frames: int = int(180 * fps)
+    pulse_width_frames: int = int(5 * fps)
+    min_off_frames: int = int(35 * fps)
+    max_off_frames: int = int(70 * fps)
     max_duty_cycle: float = 0.15
     max_events: Optional[int] = None
     seed: int = 0
