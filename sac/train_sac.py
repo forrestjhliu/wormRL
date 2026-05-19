@@ -121,6 +121,101 @@ def compute_convergence_metrics(
     }
 
 
+TRAIN_EVAL_METRIC_KEYS = (
+    "q1_loss",
+    "q2_loss",
+    "actor_loss",
+    "alpha",
+    "entropy",
+    "critic_loss",
+    "entropy_gap",
+    "mean_prob_action1",
+    "pseudo_reward_soft_raw",
+    "pseudo_reward_hard_raw",
+    "pseudo_reward_soft_lift",
+    "pseudo_reward_hard_lift",
+    "pseudo_reward_hard_raw_sum",
+    "pseudo_reward_hard_lift_sum",
+    "pseudo_reward_action1_ratio",
+    "pseudo_reward_action1_count",
+    "pseudo_reward_conditional_raw_mean",
+    "pseudo_reward_conditional_lift_mean",
+    "pseudo_reward_positive_pick_ratio",
+    "pseudo_reward_raw_mean",
+    "pseudo_reward_raw_std",
+    "pseudo_reward_threshold",
+    "critic_rel_improve",
+    "critic_cv",
+    "entropy_gap_ma",
+    "convergence_score",
+)
+
+TRAIN_EVAL_RANGE_KEYS = (
+    "mean_prob_action1",
+    "pseudo_reward_hard_lift",
+    "pseudo_reward_soft_lift",
+    "pseudo_reward_action1_ratio",
+    "pseudo_reward_positive_pick_ratio",
+    "convergence_score",
+    "critic_loss",
+    "critic_cv",
+)
+
+
+def _finite_metric_values(records, key: str) -> np.ndarray:
+    values = []
+    for record in records:
+        value = record.get(key)
+        try:
+            value_f = float(value)
+        except (TypeError, ValueError):
+            continue
+        if np.isfinite(value_f):
+            values.append(value_f)
+    return np.asarray(values, dtype=np.float32)
+
+
+def summarize_train_eval_step(
+    records,
+    *,
+    step: int,
+    ensemble_n: int,
+    active_agents_before: int,
+    active_agents_after: int,
+    early_stopped_total: int,
+) -> dict:
+    """Build the compact train_log.jsonl row for one evaluation step."""
+    summary = {
+        "record_type": "train_summary",
+        "schema_version": 1,
+        "step": int(step),
+        "ensemble_n": int(ensemble_n),
+        "eval_agents": int(len(records)),
+        "active_agents_before": int(active_agents_before),
+        "active_agents_after": int(active_agents_after),
+        "early_stopped_total": int(early_stopped_total),
+        "converged_now_count": int(sum(1 for item in records if bool(item.get("converged_now")))),
+        "converged_streak_max": int(max([int(item.get("converged_streak", 0)) for item in records] or [0])),
+    }
+    for key in TRAIN_EVAL_METRIC_KEYS:
+        values = _finite_metric_values(records, key)
+        summary[key] = float(values.mean()) if values.size else float("nan")
+    for key in TRAIN_EVAL_RANGE_KEYS:
+        values = _finite_metric_values(records, key)
+        if values.size:
+            summary[f"{key}_min"] = float(values.min())
+            summary[f"{key}_max"] = float(values.max())
+        else:
+            summary[f"{key}_min"] = float("nan")
+            summary[f"{key}_max"] = float("nan")
+    return summary
+
+
+def append_jsonl(path: str, record: dict) -> None:
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
 def build_pseudo_reward_eval(states_t: np.ndarray, target: np.ndarray):
     """Build a replay-aligned offline evaluation window for policy pseudo reward.
 
@@ -489,7 +584,10 @@ def train_sac_from_arrays(
     )
 
     log_path = os.path.join(cfg.out_dir, "train_log.jsonl")
+    agent_log_path = os.path.join(cfg.out_dir, "train_agent_log.jsonl")
     with open(log_path, "w", encoding="utf-8") as _:
+        pass
+    with open(agent_log_path, "w", encoding="utf-8") as _:
         pass
 
     eval_every = max(int(cfg.eval_every), 1)
@@ -532,6 +630,8 @@ def train_sac_from_arrays(
         if (step + 1) % eval_every == 0:
             # 所有 agent 同时推理 [N, V, 2]
             all_probs = ensemble.act_prob_per_agent(pseudo_eval["states"])  # [N, V, 2]
+            eval_records = []
+            active_agents_before = int(active_mask.sum().item())
 
             for agent_idx in range(n_agents):
                 if not active_mask[agent_idx]:
@@ -584,8 +684,11 @@ def train_sac_from_arrays(
                     per_agent["converged_streak"][agent_idx] = 0
                 rec["converged_streak"] = int(per_agent["converged_streak"][agent_idx])
 
-                with open(log_path, "a", encoding="utf-8") as f:
-                    f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                agent_rec = dict(rec)
+                agent_rec["record_type"] = "agent_eval"
+                agent_rec["schema_version"] = 1
+                eval_records.append(agent_rec)
+                append_jsonl(agent_log_path, agent_rec)
 
                 if (cfg.early_stop and (step + 1) >= cfg.es_min_steps
                         and per_agent["converged_streak"][agent_idx] >= cfg.es_patience):
@@ -597,6 +700,18 @@ def train_sac_from_arrays(
                         f"(score={rec['convergence_score']:.4f}, "
                         f"streak={per_agent['converged_streak'][agent_idx]})"
                     )
+
+            append_jsonl(
+                log_path,
+                summarize_train_eval_step(
+                    eval_records,
+                    step=step + 1,
+                    ensemble_n=n_agents,
+                    active_agents_before=active_agents_before,
+                    active_agents_after=int(active_mask.sum().item()),
+                    early_stopped_total=int(sum(per_agent["early_stopped"])),
+                ),
+            )
 
             # 所有 agent 都已收敛则提前结束
             if not active_mask.any():
@@ -681,6 +796,8 @@ def train_sac_from_arrays(
         "agent_summaries": agent_summaries,
         "ensemble_summary": summary,
         "out_dir": cfg.out_dir,
+        "train_log_path": log_path,
+        "train_agent_log_path": agent_log_path,
     }
 
 

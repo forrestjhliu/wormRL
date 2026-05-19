@@ -24,7 +24,17 @@ try:
         light_event_end_indices,
         resolve_post_light_frame_offsets,
     )
-    from .h5_to_feature import generate_messages_from_h5, load_light_labels_for_frame_times, messages_to_feature_matrix
+    from .h5_to_feature import (
+        extract_frame_index,
+        generate_messages_from_h5,
+        load_light_labels_for_frame_times,
+        messages_to_feature_matrix,
+    )
+    from .inference_logging import (
+        build_inference_log_metadata,
+        extract_frame_time_info,
+        write_inference_log_jsonl,
+    )
 except ImportError:
     from config import (
         DEFAULT_TRAIN_CONFIG,
@@ -39,7 +49,17 @@ except ImportError:
         light_event_end_indices,
         resolve_post_light_frame_offsets,
     )
-    from h5_to_feature import generate_messages_from_h5, load_light_labels_for_frame_times, messages_to_feature_matrix
+    from h5_to_feature import (
+        extract_frame_index,
+        generate_messages_from_h5,
+        load_light_labels_for_frame_times,
+        messages_to_feature_matrix,
+    )
+    from inference_logging import (
+        build_inference_log_metadata,
+        extract_frame_time_info,
+        write_inference_log_jsonl,
+    )
 
 try:
     from utils.filter import batch_denoise_median_sg
@@ -1006,6 +1026,7 @@ def run_naive_online_inference(
         duty_window_frames=int(inference_duty_window_frames),
         max_duty_cycle=float(inference_max_duty_cycle),
     )
+    frame_diagnostics: list[dict[str, Any]] = []
     run_until_interrupted = float(duration_sec) <= 0.0
     t_start_mono = time.monotonic()
     t_start_utc = time.time()
@@ -1023,6 +1044,8 @@ def run_naive_online_inference(
                 continue
 
             frames += 1
+            source_frame_index = extract_frame_index(msg, frames)
+            frame_time_info = extract_frame_time_info(msg, source_frame_index)
             value = extract_online_neuron_value(msg, selected_id, int(channel_index))
             matched_frames += int(np.isfinite(value))
             raw_action = decide_action_for_value(
@@ -1041,8 +1064,27 @@ def run_naive_online_inference(
                 if action == 1 and int(cooldown_steps) > 0:
                     cooldown = int(cooldown_steps)
 
-            raw_action1_count += int(action == 1)
-            action, block_reason = action_guard.filter(action, frames)
+            guard_input_action = int(action)
+            raw_action1_count += int(guard_input_action == 1)
+            action, block_reason = action_guard.filter(guard_input_action, frames)
+            frame_diagnostics.append(
+                {
+                    "frame": int(frames),
+                    "source_frame_index": int(source_frame_index),
+                    "frame_time": frame_time_info["frame_time"],
+                    "frame_time_source": frame_time_info["frame_time_source"],
+                    "frame_time_fallback": bool(frame_time_info["frame_time_fallback"]),
+                    "selected_neuron_id": int(selected_id),
+                    "selected_value": float(value),
+                    "policy_action": int(raw_action),
+                    "raw_action": int(guard_input_action),
+                    "action": int(action),
+                    "p_action1": float(raw_action),
+                    "matched": bool(np.isfinite(value)),
+                    "cooldown_remaining": int(cooldown),
+                    "block_reason": block_reason,
+                }
+            )
 
             if action == 1:
                 action1_count += 1
@@ -1076,6 +1118,7 @@ def run_naive_online_inference(
         print("[naive-online] cleanup complete")
 
     t_end_utc = time.time()
+    elapsed_sec = float(time.monotonic() - t_start_mono)
     guard_stats = action_guard.summary()
     guard_stats.update(
         {
@@ -1083,14 +1126,50 @@ def run_naive_online_inference(
             "final_action1_count": int(action1_count),
             "raw_action1_ratio": float(raw_action1_count / max(1, frames)),
             "final_action1_ratio": float(action1_count / max(1, frames)),
+            "interrupted": bool(interrupted),
         }
     )
+    inference_log_path = Path(out_dir) / "naive_inference_log.jsonl"
+    inference_log_metadata = build_inference_log_metadata(
+        controller="naive",
+        mode="real",
+        frame_records=frame_diagnostics,
+        t_start_utc=float(t_start_utc),
+        t_end_utc=float(t_end_utc),
+        elapsed_sec=elapsed_sec,
+        interrupted=bool(interrupted),
+        extra={
+            "selected_neuron_id": int(selected_id),
+            "selected_neuron_index": int(selected_idx),
+        },
+    )
+    write_inference_log_jsonl(
+        inference_log_path,
+        metadata=inference_log_metadata,
+        frame_records=frame_diagnostics,
+    )
+    print(f"[naive-online] inference log saved: {inference_log_path}")
+    if int(inference_log_metadata["frame_time_missing_count"]) > 0:
+        print(
+            "[naive-online] WARNING: "
+            f"{inference_log_metadata['frame_time_missing_count']} inference frames "
+            "did not include frame_time."
+        )
+    if int(inference_log_metadata["frame_time_fallback_count"]) > 0:
+        print(
+            "[naive-online] WARNING: "
+            f"{inference_log_metadata['frame_time_fallback_count']} inference frames "
+            "used frame_index as frame_time fallback."
+        )
+
     online_result = {
         "mode": "online",
         "interrupted": bool(interrupted),
         "t_start_utc": float(t_start_utc),
         "t_end_utc": float(t_end_utc),
-        "elapsed_sec": float(time.monotonic() - t_start_mono),
+        "elapsed_sec": elapsed_sec,
+        "inference_log": inference_log_metadata,
+        "inference_log_path": str(inference_log_path),
         "frames": int(frames),
         "matched_frames": int(matched_frames),
         "raw_action1_count": int(raw_action1_count),

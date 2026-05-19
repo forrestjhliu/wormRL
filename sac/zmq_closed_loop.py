@@ -22,10 +22,16 @@ try:
     from .h5_to_feature import (
         compute_binary_metrics,
         ensemble_action,
+        extract_frame_index,
         generate_messages_from_h5,
         load_h5_frame_data,
         load_ensemble_agents,
         make_train_config,
+    )
+    from .inference_logging import (
+        build_inference_log_metadata,
+        extract_frame_time_info,
+        write_inference_log_jsonl,
     )
     from .train_sac import resolve_device, train_sac_from_arrays
     from .naive_baseline import (
@@ -41,10 +47,16 @@ except ImportError:
     from h5_to_feature import (
         compute_binary_metrics,
         ensemble_action,
+        extract_frame_index,
         generate_messages_from_h5,
         load_h5_frame_data,
         load_ensemble_agents,
         make_train_config,
+    )
+    from inference_logging import (
+        build_inference_log_metadata,
+        extract_frame_time_info,
+        write_inference_log_jsonl,
     )
     from train_sac import resolve_device, train_sac_from_arrays
     from naive_baseline import (
@@ -295,6 +307,7 @@ def run_online_workflow(
             agents=[],
             projector=None,
             action_threshold=action_threshold,
+            controller="naive",
             action_fn=_make_naive_action_fn(
                 policy=policy,
                 channel_index=int(channel_index),
@@ -409,6 +422,7 @@ def run_online_workflow(
         )
     else:
         result = _run_real_inference(
+            out_dir=out_dir,
             agents=agents,
             projector=projector,
             action_threshold=action_threshold,
@@ -565,6 +579,7 @@ def _run_dummy_inference(
     action_threshold: float,
     zmq_host: str,
     zmq_port: int,
+    controller: str = "sac",
     action_fn: Optional[Any] = None,
     labjack_enabled: bool = False,
     inference_guard_enabled: bool = DEFAULT_TRAIN_CONFIG.inference_guard_enabled,
@@ -610,6 +625,7 @@ def _run_dummy_inference(
         target_state=target_state,
     )
     t_end_utc = time.time()
+    elapsed_sec = float(time.monotonic() - t_start_mono)
 
     publisher_proc.join(timeout=5)
     if publisher_proc.is_alive():
@@ -639,10 +655,42 @@ def _run_dummy_inference(
           f"f1={metrics.get('f1', 'N/A')}")
 
     # 保存
+    controller_name = str(controller).lower()
+    inference_log_path = out_dir / f"{controller_name}_dummy_inference_log.jsonl"
+    inference_log_metadata = build_inference_log_metadata(
+        controller=controller_name,
+        mode="dummy",
+        frame_records=frame_diagnostics,
+        t_start_utc=float(t_start_utc),
+        t_end_utc=float(t_end_utc),
+        elapsed_sec=elapsed_sec,
+        interrupted=bool(guard_stats.get("interrupted", False)),
+    )
+    write_inference_log_jsonl(
+        inference_log_path,
+        metadata=inference_log_metadata,
+        frame_records=frame_diagnostics,
+    )
+    print(f"[dummy] Inference log saved to {inference_log_path}")
+    if int(inference_log_metadata["frame_time_missing_count"]) > 0:
+        print(
+            "[dummy] WARNING: "
+            f"{inference_log_metadata['frame_time_missing_count']} inference frames "
+            "did not include frame_time."
+        )
+    if int(inference_log_metadata["frame_time_fallback_count"]) > 0:
+        print(
+            "[dummy] WARNING: "
+            f"{inference_log_metadata['frame_time_fallback_count']} inference frames "
+            "used frame_index as frame_time fallback."
+        )
+
     result = {
         "t_start_utc": float(t_start_utc),
         "t_end_utc": float(t_end_utc),
-        "elapsed_sec": float(time.monotonic() - t_start_mono),
+        "elapsed_sec": elapsed_sec,
+        "inference_log": inference_log_metadata,
+        "inference_log_path": str(inference_log_path),
         "predictions": [int(p) for p in predictions],
         "evaluation": metrics,
         "frame_diagnostics": frame_diagnostics,
@@ -662,6 +710,7 @@ def _run_dummy_inference(
 # ============================================================
 
 def _run_real_inference(
+    out_dir: Path,
     agents: List[Any],
     projector: OnlineFeatureProjector,
     action_threshold: float,
@@ -694,11 +743,43 @@ def _run_real_inference(
         target_state=target_state,
     )
     t_end_utc = time.time()
+    elapsed_sec = float(time.monotonic() - t_start_mono)
+
+    inference_log_path = out_dir / "sac_inference_log.jsonl"
+    inference_log_metadata = build_inference_log_metadata(
+        controller="sac",
+        mode="real",
+        frame_records=frame_diagnostics,
+        t_start_utc=float(t_start_utc),
+        t_end_utc=float(t_end_utc),
+        elapsed_sec=elapsed_sec,
+        interrupted=bool(guard_stats.get("interrupted", False)),
+    )
+    write_inference_log_jsonl(
+        inference_log_path,
+        metadata=inference_log_metadata,
+        frame_records=frame_diagnostics,
+    )
+    print(f"[real] Inference log saved to {inference_log_path}")
+    if int(inference_log_metadata["frame_time_missing_count"]) > 0:
+        print(
+            "[real] WARNING: "
+            f"{inference_log_metadata['frame_time_missing_count']} inference frames "
+            "did not include frame_time."
+        )
+    if int(inference_log_metadata["frame_time_fallback_count"]) > 0:
+        print(
+            "[real] WARNING: "
+            f"{inference_log_metadata['frame_time_fallback_count']} inference frames "
+            "used frame_index as frame_time fallback."
+        )
 
     return {
         "t_start_utc": float(t_start_utc),
         "t_end_utc": float(t_end_utc),
-        "elapsed_sec": float(time.monotonic() - t_start_mono),
+        "elapsed_sec": elapsed_sec,
+        "inference_log": inference_log_metadata,
+        "inference_log_path": str(inference_log_path),
         "num_actions": len(actions),
         "action1_count": int(sum(1 for a in actions if a == 1)),
         "actions": actions,
@@ -812,6 +893,7 @@ def _subscribe_and_infer(
     target = None if target_state is None else np.asarray(target_state, dtype=np.float32).reshape(-1)
     frame_count = 0
     state_ready_count = 0
+    interrupted = False
 
     print(f"[subscriber] Listening on tcp://{zmq_host}:{zmq_port} ...")
     print(f"[subscriber] inference guard: {json.dumps(action_guard.summary(), ensure_ascii=False)}")
@@ -834,6 +916,8 @@ def _subscribe_and_infer(
                 continue
 
             frame_count += 1
+            source_frame_index = extract_frame_index(msg, frame_count)
+            frame_time_info = extract_frame_time_info(msg, source_frame_index)
             state = None
             if action_fn is None:
                 if projector is None:
@@ -865,10 +949,17 @@ def _subscribe_and_infer(
             frame_diagnostics.append(
                 {
                     "frame": int(frame_count),
+                    "source_frame_index": int(source_frame_index),
+                    "frame_time": frame_time_info["frame_time"],
+                    "frame_time_source": frame_time_info["frame_time_source"],
+                    "frame_time_fallback": bool(frame_time_info["frame_time_fallback"]),
                     "raw_action": int(raw_action),
                     "action": int(action),
                     "p_action1": float(p_action1),
                     "coverage_ratio": float(stats.get("coverage_ratio", 0.0)),
+                    "selected_value": (
+                        None if stats.get("selected_value") is None else float(stats.get("selected_value"))
+                    ),
                     "state_ready": bool(state is not None),
                     "state_norm": state_norm,
                     "distance_to_target": distance_to_target,
@@ -900,6 +991,7 @@ def _subscribe_and_infer(
                     f"action1_ratio={sum(1 for a in actions if a == 1) / max(1, len(actions)):.3f}")
 
     except KeyboardInterrupt:
+        interrupted = True
         print(f"[subscriber] Interrupted after {frame_count} frames. Stopping.")
     finally:
         sock.close()
@@ -915,6 +1007,7 @@ def _subscribe_and_infer(
             "final_action1_count": int(sum(1 for a in actions if a == 1)),
             "raw_action1_ratio": float(sum(1 for a in raw_actions if a == 1) / max(1, len(raw_actions))),
             "final_action1_ratio": float(sum(1 for a in actions if a == 1) / max(1, len(actions))),
+            "interrupted": bool(interrupted),
         }
     )
     _finalize_frame_diagnostics(frame_diagnostics, horizon=3)
