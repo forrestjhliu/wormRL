@@ -440,6 +440,12 @@ def run_online_workflow(
     offline_ids = neuron_ids
     pca_components = np.load(out_dir / "pca_components.npy").astype(np.float32)
     pca_mean = np.load(out_dir / "pca_mean.npy").astype(np.float32).reshape(-1)
+    pca_score_scale_path = out_dir / "pca_score_scale.npy"
+    pca_score_scale = (
+        np.load(pca_score_scale_path).astype(np.float32).reshape(-1)
+        if pca_score_scale_path.exists()
+        else None
+    )
     target_state = np.load(out_dir / "target_state.npy").astype(np.float32).reshape(-1)
     target_neuron_stats = {}
     target_neuron_stats_path = out_dir / "target_neuron_stats.json"
@@ -455,6 +461,7 @@ def run_online_workflow(
         pca_components=pca_components,
         pca_mean=pca_mean,
         stack_frames=int(agent_meta["stack_frames"]),
+        pca_score_scale=pca_score_scale,
         channel_index=channel_index,
         fill_policy=fill_policy,
         ava_id=result_ava_id,
@@ -681,33 +688,35 @@ def _run_dummy_inference(
         name="zmq-publisher",
     )
     publisher_proc.start()
-    time.sleep(float(subscriber_start_delay))
+    try:
+        time.sleep(float(subscriber_start_delay))
 
-    # ---- 订阅推理 ----
-    print(f"[dummy] Starting ZMQ subscriber...")
-    t_start_utc = time.time()
-    t_start_mono = time.monotonic()
-    predictions, guard_stats, frame_diagnostics = _subscribe_and_infer(
-        agents=agents, projector=projector,
-        action_threshold=action_threshold,
-        action_fn=action_fn,
-        zmq_host=zmq_host, zmq_port=zmq_port,
-        expected_frames=len(test_messages),
-        timeout_extra_sec=10,
-        verbose=True,
-        labjack_enabled=labjack_enabled,
-        inference_guard_enabled=inference_guard_enabled,
-        inference_duty_window_frames=inference_duty_window_frames,
-        inference_max_duty_cycle=inference_max_duty_cycle,
-        target_state=target_state,
-    )
-    t_end_utc = time.time()
-    elapsed_sec = float(time.monotonic() - t_start_mono)
+        # ---- 订阅推理 ----
+        print(f"[dummy] Starting ZMQ subscriber...")
+        t_start_utc = time.time()
+        t_start_mono = time.monotonic()
+        predictions, guard_stats, frame_diagnostics = _subscribe_and_infer(
+            agents=agents, projector=projector,
+            action_threshold=action_threshold,
+            action_fn=action_fn,
+            zmq_host=zmq_host, zmq_port=zmq_port,
+            expected_frames=len(test_messages),
+            timeout_extra_sec=10,
+            verbose=True,
+            labjack_enabled=labjack_enabled,
+            inference_guard_enabled=inference_guard_enabled,
+            inference_duty_window_frames=inference_duty_window_frames,
+            inference_max_duty_cycle=inference_max_duty_cycle,
+            target_state=target_state,
+        )
+        t_end_utc = time.time()
+        elapsed_sec = float(time.monotonic() - t_start_mono)
 
-    publisher_proc.join(timeout=5)
-    if publisher_proc.is_alive():
-        publisher_proc.terminate()
-        publisher_proc.join()
+    finally:
+        publisher_proc.join(timeout=1)
+        if publisher_proc.is_alive():
+            publisher_proc.terminate()
+            publisher_proc.join(timeout=5)
 
     # ---- 评估 ----
     n = min(len(predictions), len(test_light))
@@ -880,22 +889,27 @@ def _run_real_inference(
 
 def _publish_zmq_process(messages: List[dict], host: str, port: int) -> None:
     """子进程入口: 逐条发布 ZMQ 消息, 发完后发一条 None 作为结束信号。"""
-    ctx = zmq.Context.instance()
+    ctx = zmq.Context()
     sock = ctx.socket(zmq.PUB)
-    sock.bind(f"tcp://{host}:{port}")
-    time.sleep(1.0)  # 等待订阅者连接 (ZMQ slow-joiner)
+    try:
+        sock.bind(f"tcp://{host}:{port}")
+        time.sleep(1.0)  # 等待订阅者连接 (ZMQ slow-joiner)
 
-    for i, msg in enumerate(messages):
-        sock.send_pyobj(msg)
-        if i % 100 == 0:
-            print(f"[publisher] sent {i + 1}/{len(messages)}")
-        time.sleep(1.0 / DEFAULT_TRAIN_CONFIG.fps)
+        for i, msg in enumerate(messages):
+            sock.send_pyobj(msg)
+            if i % 100 == 0:
+                print(f"[publisher] sent {i + 1}/{len(messages)}")
+            time.sleep(1.0 / DEFAULT_TRAIN_CONFIG.fps)
 
-    # 发送结束信号
-    sock.send_pyobj(None)
-    time.sleep(0.5)
-    sock.close()
-    print(f"[publisher] Done. Sent {len(messages)} messages.")
+        # 发送结束信号
+        sock.send_pyobj(None)
+        time.sleep(0.5)
+        print(f"[publisher] Done. Sent {len(messages)} messages.")
+    except KeyboardInterrupt:
+        print("[publisher] Interrupted.")
+    finally:
+        sock.close(linger=0)
+        ctx.term()
 
 
 # ============================================================
@@ -962,11 +976,11 @@ def _subscribe_and_infer(
     sock.connect(f"tcp://{zmq_host}:{zmq_port}")
 
     # 为期望帧数估算超时; 无限模式使用阻塞接收
+    timeout_deadline = None
     if expected_frames:
-        timeout_ms = int(expected_frames * (1000.0 / DEFAULT_TRAIN_CONFIG.fps) + timeout_extra_sec * 1000)
-        sock.setsockopt(zmq.RCVTIMEO, timeout_ms)
-    else:
-        sock.setsockopt(zmq.RCVTIMEO, -1)
+        extra_sec = 0.0 if timeout_extra_sec is None else float(timeout_extra_sec)
+        timeout_deadline = time.monotonic() + expected_frames / float(DEFAULT_TRAIN_CONFIG.fps) + extra_sec
+    sock.setsockopt(zmq.RCVTIMEO, 1000)
 
     action_guard = InferenceActionGuard(
         enabled=inference_guard_enabled,
@@ -991,8 +1005,10 @@ def _subscribe_and_infer(
             try:
                 msg = sock.recv_pyobj()
             except zmq.Again:
-                print(f"[subscriber] Timeout after {frame_count} frames. Stopping.")
-                break
+                if timeout_deadline is not None and time.monotonic() >= timeout_deadline:
+                    print(f"[subscriber] Timeout after {frame_count} frames. Stopping.")
+                    break
+                continue
 
             if msg is None:
                 print(f"[subscriber] Received stop signal. Total frames: {frame_count}")
@@ -1089,7 +1105,7 @@ def _subscribe_and_infer(
         interrupted = True
         print(f"[subscriber] Interrupted after {frame_count} frames. Stopping.")
     finally:
-        sock.close()
+        sock.close(linger=0)
         if labjack_sender is not None:
             labjack_sender.send_operations([
                 labjack_sender.make_operation(0, [0, 0, 0, 0, 0, 0, 0, 0]),
