@@ -242,7 +242,7 @@ def build_states(
 def project_states_with_pca(
     ratio_t116: np.ndarray,
     pca: PCA,
-    stack_frames: int = int(5 * fps),
+    stack_frames: int = int(3 * fps),
     extra_frame_feature: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Project new time-major features with an existing PCA, then stack frames."""
