@@ -374,6 +374,7 @@ def run_online_workflow(
     offline_ids = neuron_ids
     pca_components = np.load(out_dir / "pca_components.npy").astype(np.float32)
     pca_mean = np.load(out_dir / "pca_mean.npy").astype(np.float32).reshape(-1)
+    target_state = np.load(out_dir / "target_state.npy").astype(np.float32).reshape(-1)
 
     projector = OnlineFeatureProjector(
         offline_neuron_ids=offline_ids,
@@ -403,6 +404,7 @@ def run_online_workflow(
             inference_guard_enabled=inference_guard_enabled,
             inference_duty_window_frames=inference_duty_window_frames,
             inference_max_duty_cycle=inference_max_duty_cycle,
+            target_state=target_state,
         )
     else:
         result = _run_real_inference(
@@ -416,6 +418,7 @@ def run_online_workflow(
             inference_guard_enabled=inference_guard_enabled,
             inference_duty_window_frames=inference_duty_window_frames,
             inference_max_duty_cycle=inference_max_duty_cycle,
+            target_state=target_state,
         )
 
     result["controller"] = controller
@@ -568,6 +571,7 @@ def _run_dummy_inference(
     inference_max_duty_cycle: float = DEFAULT_TRAIN_CONFIG.inference_max_duty_cycle,
     result_filename: Optional[str] = "online_dummy_result.json",
     subscriber_start_delay: float = 1.5,
+    target_state: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
     """Dummy 模式: 将测试集发布到 ZMQ, 同时订阅推理, 对比 ground truth。
 
@@ -590,7 +594,7 @@ def _run_dummy_inference(
     print(f"[dummy] Starting ZMQ subscriber...")
     t_start_utc = time.time()
     t_start_mono = time.monotonic()
-    predictions, guard_stats = _subscribe_and_infer(
+    predictions, guard_stats, frame_diagnostics = _subscribe_and_infer(
         agents=agents, projector=projector,
         action_threshold=action_threshold,
         action_fn=action_fn,
@@ -602,6 +606,7 @@ def _run_dummy_inference(
         inference_guard_enabled=inference_guard_enabled,
         inference_duty_window_frames=inference_duty_window_frames,
         inference_max_duty_cycle=inference_max_duty_cycle,
+        target_state=target_state,
     )
     t_end_utc = time.time()
 
@@ -639,6 +644,7 @@ def _run_dummy_inference(
         "elapsed_sec": float(time.monotonic() - t_start_mono),
         "predictions": [int(p) for p in predictions],
         "evaluation": metrics,
+        "frame_diagnostics": frame_diagnostics,
         "inference_guard": guard_stats,
     }
     if result_filename is not None:
@@ -665,6 +671,7 @@ def _run_real_inference(
     inference_guard_enabled: bool = DEFAULT_TRAIN_CONFIG.inference_guard_enabled,
     inference_duty_window_frames: int = DEFAULT_TRAIN_CONFIG.inference_duty_window_frames,
     inference_max_duty_cycle: float = DEFAULT_TRAIN_CONFIG.inference_max_duty_cycle,
+    target_state: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
     """Real 模式: 订阅外部 ZMQ, 无限循环推理直到 max_frames。"""
     print(f"[real] Connecting to ZMQ PUB at tcp://{zmq_host}:{zmq_port} ...")
@@ -672,7 +679,7 @@ def _run_real_inference(
 
     t_start_utc = time.time()
     t_start_mono = time.monotonic()
-    actions, guard_stats = _subscribe_and_infer(
+    actions, guard_stats, frame_diagnostics = _subscribe_and_infer(
         agents=agents, projector=projector,
         action_threshold=action_threshold,
         zmq_host=zmq_host, zmq_port=zmq_port,
@@ -683,6 +690,7 @@ def _run_real_inference(
         inference_guard_enabled=inference_guard_enabled,
         inference_duty_window_frames=inference_duty_window_frames,
         inference_max_duty_cycle=inference_max_duty_cycle,
+        target_state=target_state,
     )
     t_end_utc = time.time()
 
@@ -693,6 +701,7 @@ def _run_real_inference(
         "num_actions": len(actions),
         "action1_count": int(sum(1 for a in actions if a == 1)),
         "actions": actions,
+        "frame_diagnostics": frame_diagnostics,
         "inference_guard": guard_stats,
     }
 
@@ -725,6 +734,24 @@ def _publish_zmq_process(messages: List[dict], host: str, port: int) -> None:
 # ZMQ 订阅推理循环
 # ============================================================
 
+def _finalize_frame_diagnostics(
+    frame_diagnostics: List[Dict[str, Any]],
+    *,
+    horizon: int = 3,
+) -> None:
+    distances = [item.get("distance_to_target") for item in frame_diagnostics]
+    for idx, item in enumerate(frame_diagnostics):
+        reward = None
+        future_idx = idx + int(horizon)
+        if future_idx < len(distances):
+            current = distances[idx]
+            future = distances[future_idx]
+            if current is not None and future is not None:
+                reward = float(current) - float(future)
+        item["reward_horizon"] = reward
+        item["reward_horizon_frames"] = int(horizon)
+
+
 def _subscribe_and_infer(
     agents: List[Any],
     projector: Optional[OnlineFeatureProjector],
@@ -739,7 +766,8 @@ def _subscribe_and_infer(
     inference_guard_enabled: bool = DEFAULT_TRAIN_CONFIG.inference_guard_enabled,
     inference_duty_window_frames: int = DEFAULT_TRAIN_CONFIG.inference_duty_window_frames,
     inference_max_duty_cycle: float = DEFAULT_TRAIN_CONFIG.inference_max_duty_cycle,
-) -> Tuple[List[int], Dict[str, Any]]:
+    target_state: Optional[np.ndarray] = None,
+) -> Tuple[List[int], Dict[str, Any], List[Dict[str, Any]]]:
     """ZMQ SUB 循环: 逐帧接收 → OnlineFeatureProjector → ensemble 投票。
 
     Args:
@@ -779,6 +807,8 @@ def _subscribe_and_infer(
     )
     actions: List[int] = []
     raw_actions: List[int] = []
+    frame_diagnostics: List[Dict[str, Any]] = []
+    target = None if target_state is None else np.asarray(target_state, dtype=np.float32).reshape(-1)
     frame_count = 0
     state_ready_count = 0
 
@@ -820,9 +850,30 @@ def _subscribe_and_infer(
                 raw_action, p_action1, stats = action_fn(msg)
 
             action, block_reason = action_guard.filter(raw_action, frame_count)
+            state_norm = None
+            distance_to_target = None
+            if state is not None:
+                state_arr = np.asarray(state, dtype=np.float32).reshape(-1)
+                if np.isfinite(state_arr).all():
+                    state_norm = float(np.linalg.norm(state_arr))
+                    if target is not None and target.shape[0] == state_arr.shape[0]:
+                        distance_to_target = float(np.linalg.norm(state_arr - target))
 
             raw_actions.append(raw_action)
             actions.append(action)
+            frame_diagnostics.append(
+                {
+                    "frame": int(frame_count),
+                    "raw_action": int(raw_action),
+                    "action": int(action),
+                    "p_action1": float(p_action1),
+                    "coverage_ratio": float(stats.get("coverage_ratio", 0.0)),
+                    "state_ready": bool(state is not None),
+                    "state_norm": state_norm,
+                    "distance_to_target": distance_to_target,
+                    "block_reason": block_reason,
+                }
+            )
 
             # LabJack 输出: 每个 action=1 独立发送指令
             if labjack_sender is not None and action == 1:
@@ -862,11 +913,12 @@ def _subscribe_and_infer(
             "final_action1_ratio": float(sum(1 for a in actions if a == 1) / max(1, len(actions))),
         }
     )
+    _finalize_frame_diagnostics(frame_diagnostics, horizon=3)
     print(f"[subscriber] Done. {frame_count} frames, {state_ready_count} state-ready, "
           f"raw_action1_count={guard_stats['raw_action1_count']}, "
           f"action1_count={guard_stats['final_action1_count']}, "
           f"blocked={guard_stats['blocked_total']}")
-    return actions, guard_stats
+    return actions, guard_stats, frame_diagnostics
 
 
 # ============================================================

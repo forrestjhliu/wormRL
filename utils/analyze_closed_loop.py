@@ -38,12 +38,17 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 # w4 1397.0, 2009.0
 # w5 1270.0, 1770.0
 
-_EXPERIMENT_PATH = PROJECT_ROOT / r"outputs\closed_loop_data\20260507_w4"
-_TRAIN_CUTOFF_TIME = 1397.0
-_RL_INFERENCE_START_TIME = 2009.0
+_EXPERIMENT_PATH = PROJECT_ROOT / r"outputs\20260518\post_analyze_full_20260518_18-54-05\data_loader_saved.h5"
+_MODEL_ARTIFACTS_DIR = None  # None means use the experiment folder if artifacts exist.
+_TRAIN_CUTOFF_TIME = 1830.0
+_RL_INFERENCE_START_TIME = 2000.0
+_RL_INFERENCE_END_TIME = 2440  # None means the final frame in the H5 file.
+_NAIVE_BASELINE_START_TIME = 2800
+_NAIVE_BASELINE_END_TIME = 3650
 
 # Analysis-specific constants (not in TrainConfig)
 _SIGNAL_FIELD = "smoothed_signals"
+_MODEL_SIGNAL_FIELD = "all_raw_signals"
 _REWARD_HORIZON = 3
 _DIST_ROLLING_WINDOW = 25
 _EVENT_BEFORE_FRAMES = int(_train_cfg.analysis_event_before_frames)
@@ -56,16 +61,26 @@ PHASE_LABELS = {
     "train/pre-RL": "data collection",
     "gap": "gap",
     "RL test": "RL inference",
+    "naive baseline": "naive baseline",
 }
 PHASE_COLORS = {
     "train/pre-RL": "#d97706",
     "gap": "#475569",
     "RL test": "#b91c1c",
+    "naive baseline": "#047857",
 }
 PHASE_LINE_COLORS = {
     "train/pre-RL": "#7c2d12",
     "gap": "#1e293b",
     "RL test": "#7f1d1d",
+    "naive baseline": "#064e3b",
+}
+
+PHASE_ORDER = ("train/pre-RL", "gap", "RL test", "naive baseline")
+LAG_SWEEP_PHASES = ("train/pre-RL", "RL test", "naive baseline")
+POLICY_PHASES = {
+    "rl": "RL test",
+    "naive": "naive baseline",
 }
 
 
@@ -123,6 +138,103 @@ def find_h5_for_folder(folder: Path) -> Path:
     return max(h5_files, key=lambda p: p.stat().st_size)
 
 
+class ArtifactPCA:
+    def __init__(
+        self,
+        components: np.ndarray,
+        mean: np.ndarray,
+        explained_variance_ratio: np.ndarray,
+    ) -> None:
+        self.components_ = np.asarray(components, dtype=np.float32)
+        self.mean_ = np.asarray(mean, dtype=np.float32).reshape(-1)
+        self.explained_variance_ratio_ = np.asarray(
+            explained_variance_ratio, dtype=np.float32
+        ).reshape(-1)
+
+    def transform(self, signal: np.ndarray) -> np.ndarray:
+        return (np.asarray(signal, dtype=np.float32) - self.mean_) @ self.components_.T
+
+
+def has_model_artifacts(folder: Path) -> bool:
+    required = (
+        "pca_components.npy",
+        "pca_mean.npy",
+        "target_state.npy",
+        "neuron_ids.npy",
+    )
+    return all((folder / name).exists() for name in required)
+
+
+def resolve_model_artifact_dir(out_dir: Path) -> Path | None:
+    if _MODEL_ARTIFACTS_DIR is not None:
+        artifact_dir = Path(_MODEL_ARTIFACTS_DIR)
+        if not artifact_dir.is_absolute():
+            artifact_dir = PROJECT_ROOT / artifact_dir
+        return artifact_dir if has_model_artifacts(artifact_dir) else None
+
+    if has_model_artifacts(out_dir):
+        return out_dir
+
+    sibling_candidates = [
+        path for path in out_dir.parent.iterdir()
+        if path.is_dir() and has_model_artifacts(path)
+    ]
+    return sibling_candidates[0] if len(sibling_candidates) == 1 else None
+
+
+def load_model_artifacts(artifact_dir: Path) -> dict[str, Any]:
+    components = np.load(artifact_dir / "pca_components.npy").astype(np.float32)
+    mean = np.load(artifact_dir / "pca_mean.npy").astype(np.float32).reshape(-1)
+    target = np.load(artifact_dir / "target_state.npy").astype(np.float32).reshape(-1)
+    neuron_ids = np.load(artifact_dir / "neuron_ids.npy").astype(np.int64).reshape(-1)
+    variance_path = artifact_dir / "pca_explained_variance_ratio.npy"
+    explained = (
+        np.load(variance_path).astype(np.float32).reshape(-1)
+        if variance_path.exists()
+        else np.full((components.shape[0],), np.nan, dtype=np.float32)
+    )
+    return {
+        "artifact_dir": artifact_dir,
+        "pca": ArtifactPCA(components, mean, explained),
+        "target": target,
+        "neuron_ids": neuron_ids,
+    }
+
+
+def align_signal_to_neuron_ids(
+    signal: np.ndarray,
+    ids: np.ndarray,
+    target_ids: np.ndarray,
+    fill_values: np.ndarray,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    ids = np.asarray(ids, dtype=np.int64).reshape(-1)
+    target_ids = np.asarray(target_ids, dtype=np.int64).reshape(-1)
+    fill_values = np.asarray(fill_values, dtype=np.float32).reshape(-1)
+    id_to_col = {int(neuron_id): idx for idx, neuron_id in enumerate(ids.tolist())}
+    aligned = np.empty((signal.shape[0], target_ids.shape[0]), dtype=np.float32)
+    missing: list[int] = []
+    for out_col, neuron_id in enumerate(target_ids.tolist()):
+        in_col = id_to_col.get(int(neuron_id))
+        if in_col is None:
+            aligned[:, out_col] = fill_values[out_col]
+            missing.append(int(neuron_id))
+        else:
+            aligned[:, out_col] = signal[:, in_col]
+    bad_mask = ~np.isfinite(aligned)
+    bad_count = int(bad_mask.sum())
+    if bad_count:
+        row_idx, col_idx = np.where(bad_mask)
+        aligned[row_idx, col_idx] = fill_values[col_idx]
+    metadata = {
+        "requested_neurons": int(target_ids.shape[0]),
+        "source_neurons": int(ids.shape[0]),
+        "matched_neurons": int(target_ids.shape[0] - len(missing)),
+        "missing_neuron_ids": missing,
+        "filled_nonfinite_values": bad_count,
+    }
+    return aligned, metadata
+
+
 def parse_number(value: Any) -> float | None:
     if isinstance(value, bytes):
         value = value.decode("utf-8", errors="ignore")
@@ -137,32 +249,73 @@ def parse_number(value: Any) -> float | None:
     return value_f if np.isfinite(value_f) else None
 
 
+def optional_boundary(value: Any, default: float | None = None) -> float | None:
+    parsed = parse_number(value)
+    return default if parsed is None else parsed
+
+
+def validate_time_boundary(name: str, value: float, times: np.ndarray) -> None:
+    if value < float(times[0]) or value > float(times[-1]):
+        raise ValueError(
+            f"{name}={value} is outside the recording time range "
+            f"[{float(times[0])}, {float(times[-1])}]."
+        )
+
+
 def manual_boundaries(
     times: np.ndarray,
     train_cutoff_time: float,
     rl_start_time: float,
+    rl_end_time: float | None,
+    naive_start_time: float | None,
+    naive_end_time: float | None,
     stack_frames: int,
-) -> tuple[int, float, float, dict[str, Any]]:
+) -> tuple[int, float, float, float, float | None, float | None, dict[str, Any]]:
     train_cutoff_frame = parse_number(train_cutoff_time)
     rl_start_frame = parse_number(rl_start_time)
     if train_cutoff_frame is None:
         raise ValueError("Please set _TRAIN_CUTOFF_TIME at the top of this file.")
     if rl_start_frame is None:
         raise ValueError("Please set _RL_INFERENCE_START_TIME at the top of this file.")
+    rl_end_frame = optional_boundary(rl_end_time, default=float(times[-1]))
+    if rl_end_frame is None:
+        raise ValueError("Please set _RL_INFERENCE_END_TIME or leave it as None.")
     if rl_start_frame < train_cutoff_frame:
         raise ValueError(
             "_RL_INFERENCE_START_TIME must be greater than or equal to _TRAIN_CUTOFF_TIME."
         )
-    if train_cutoff_frame < float(times[0]) or train_cutoff_frame > float(times[-1]):
+    if rl_end_frame < rl_start_frame:
         raise ValueError(
-            f"_TRAIN_CUTOFF_TIME={train_cutoff_frame} is outside the recording time range "
-            f"[{float(times[0])}, {float(times[-1])}]."
+            "_RL_INFERENCE_END_TIME must be greater than or equal to _RL_INFERENCE_START_TIME."
         )
-    if rl_start_frame < float(times[0]) or rl_start_frame > float(times[-1]):
+    validate_time_boundary("_TRAIN_CUTOFF_TIME", float(train_cutoff_frame), times)
+    validate_time_boundary("_RL_INFERENCE_START_TIME", float(rl_start_frame), times)
+    validate_time_boundary("_RL_INFERENCE_END_TIME", float(rl_end_frame), times)
+
+    naive_start_frame = parse_number(naive_start_time)
+    naive_end_frame = parse_number(naive_end_time)
+    if (naive_start_frame is None) != (naive_end_frame is None):
         raise ValueError(
-            f"_RL_INFERENCE_START_TIME={rl_start_frame} is outside the recording time range "
-            f"[{float(times[0])}, {float(times[-1])}]."
+            "Please set both _NAIVE_BASELINE_START_TIME and _NAIVE_BASELINE_END_TIME, "
+            "or leave both as None to skip naive baseline metrics."
         )
+    if naive_start_frame is not None and naive_end_frame is not None:
+        if naive_start_frame < train_cutoff_frame:
+            raise ValueError(
+                "_NAIVE_BASELINE_START_TIME must be greater than or equal to _TRAIN_CUTOFF_TIME."
+            )
+        if naive_end_frame < naive_start_frame:
+            raise ValueError(
+                "_NAIVE_BASELINE_END_TIME must be greater than or equal to "
+                "_NAIVE_BASELINE_START_TIME."
+            )
+        validate_time_boundary("_NAIVE_BASELINE_START_TIME", float(naive_start_frame), times)
+        validate_time_boundary("_NAIVE_BASELINE_END_TIME", float(naive_end_frame), times)
+        if max(float(rl_start_frame), float(naive_start_frame)) <= min(
+            float(rl_end_frame),
+            float(naive_end_frame),
+        ):
+            raise ValueError("RL inference and naive baseline windows must not overlap.")
 
     training_frames = int(np.searchsorted(times, train_cutoff_frame, side="right"))
     if training_frames < stack_frames + 1:
@@ -174,8 +327,26 @@ def manual_boundaries(
         "boundary_source": "manual_constants",
         "manual_train_cutoff_time": float(train_cutoff_frame),
         "manual_rl_inference_start_time": float(rl_start_frame),
+        "manual_rl_inference_end_time": (
+            None if parse_number(rl_end_time) is None else float(rl_end_frame)
+        ),
+        "resolved_rl_inference_end_time": float(rl_end_frame),
+        "manual_naive_baseline_start_time": (
+            None if naive_start_frame is None else float(naive_start_frame)
+        ),
+        "manual_naive_baseline_end_time": (
+            None if naive_end_frame is None else float(naive_end_frame)
+        ),
     }
-    return training_frames, float(train_cutoff_frame), float(rl_start_frame), metadata
+    return (
+        training_frames,
+        float(train_cutoff_frame),
+        float(rl_start_frame),
+        float(rl_end_frame),
+        None if naive_start_frame is None else float(naive_start_frame),
+        None if naive_end_frame is None else float(naive_end_frame),
+        metadata,
+    )
 
 
 def load_signal_matrix(
@@ -372,18 +543,65 @@ def reward_like_improvement(dist: np.ndarray, horizon: int) -> np.ndarray:
     return out
 
 
-def phase_for_time(value: float, train_cutoff_frame: float, rl_start_frame: float) -> str:
+def full_data_variance_explained_by_pcs(
+    signal: np.ndarray,
+    pc_scores: np.ndarray,
+    pca_mean: np.ndarray,
+) -> np.ndarray:
+    centered = np.asarray(signal, dtype=np.float32) - np.asarray(pca_mean, dtype=np.float32).reshape(1, -1)
+    finite = np.isfinite(centered).all(axis=1) & np.isfinite(pc_scores).all(axis=1)
+    out = np.full(pc_scores.shape[1], np.nan, dtype=np.float32)
+    if not finite.any():
+        return out
+    total_var = float(np.var(centered[finite], axis=0).sum())
+    if not np.isfinite(total_var) or total_var <= 0.0:
+        return out
+    out[:] = (np.var(pc_scores[finite], axis=0) / total_var * 100.0).astype(np.float32)
+    return out
+
+
+def format_variance_percent(values: np.ndarray) -> str:
+    values = np.asarray(values, dtype=np.float32).reshape(-1)
+    return " | ".join(
+        f"PC{i + 1}={float(v):.1f}%" if np.isfinite(v) else f"PC{i + 1}=N/A"
+        for i, v in enumerate(values)
+    )
+
+
+def phase_for_time(
+    value: float,
+    train_cutoff_frame: float,
+    rl_start_frame: float,
+    rl_end_frame: float,
+    naive_start_frame: float | None = None,
+    naive_end_frame: float | None = None,
+) -> str:
     if value <= train_cutoff_frame:
         return "train/pre-RL"
-    if value >= rl_start_frame:
+    if rl_start_frame <= value <= rl_end_frame:
         return "RL test"
+    if (
+        naive_start_frame is not None
+        and naive_end_frame is not None
+        and naive_start_frame <= value <= naive_end_frame
+    ):
+        return "naive baseline"
     return "gap"
 
 
-def phase_array(times: np.ndarray, train_cutoff_frame: float, rl_start_frame: float) -> np.ndarray:
+def phase_array(
+    times: np.ndarray,
+    train_cutoff_frame: float,
+    rl_start_frame: float,
+    rl_end_frame: float,
+    naive_start_frame: float | None = None,
+    naive_end_frame: float | None = None,
+) -> np.ndarray:
     phase = np.full(times.shape[0], "gap", dtype=object)
     phase[times <= train_cutoff_frame] = "train/pre-RL"
-    phase[times >= rl_start_frame] = "RL test"
+    phase[(times >= rl_start_frame) & (times <= rl_end_frame)] = "RL test"
+    if naive_start_frame is not None and naive_end_frame is not None:
+        phase[(times >= naive_start_frame) & (times <= naive_end_frame)] = "naive baseline"
     return phase
 
 
@@ -399,11 +617,21 @@ def event_effect_table(
     dist: np.ndarray,
     train_cutoff_frame: float,
     rl_start_frame: float,
+    rl_end_frame: float,
+    naive_start_frame: float | None = None,
+    naive_end_frame: float | None = None,
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for event_idx, (start, end) in enumerate(np.asarray(intervals, dtype=np.float32)):
         start_f = float(start)
-        phase = phase_for_time(start_f, train_cutoff_frame, rl_start_frame)
+        phase = phase_for_time(
+            start_f,
+            train_cutoff_frame,
+            rl_start_frame,
+            rl_end_frame,
+            naive_start_frame,
+            naive_end_frame,
+        )
         start_idx = int(np.searchsorted(times, start_f, side="left"))
         end_idx = int(np.searchsorted(times, float(end), side="right") - 1)
 
@@ -446,9 +674,12 @@ def lag_sweep_by_phase(
     dist: np.ndarray,
     train_cutoff_frame: float,
     rl_start_frame: float,
+    rl_end_frame: float,
+    naive_start_frame: float | None = None,
+    naive_end_frame: float | None = None,
 ) -> dict[str, Any]:
     lags = np.arange(0, _LAG_SWEEP_MAX_FRAMES + 1, dtype=np.int64)
-    phases = ("train/pre-RL", "RL test")
+    phases = LAG_SWEEP_PHASES
     raw = {
         phase: {
             "distance": [[] for _ in lags],
@@ -458,7 +689,14 @@ def lag_sweep_by_phase(
     }
 
     for start, _end in np.asarray(intervals, dtype=np.float32):
-        phase = phase_for_time(float(start), train_cutoff_frame, rl_start_frame)
+        phase = phase_for_time(
+            float(start),
+            train_cutoff_frame,
+            rl_start_frame,
+            rl_end_frame,
+            naive_start_frame,
+            naive_end_frame,
+        )
         if phase not in raw:
             continue
         start_idx = int(np.searchsorted(times, float(start), side="left"))
@@ -592,6 +830,9 @@ def build_target_aligned_pc_waterfall(
     target_current: np.ndarray,
     train_cutoff_frame: float,
     rl_start_frame: float,
+    rl_end_frame: float,
+    naive_start_frame: float | None = None,
+    naive_end_frame: float | None = None,
     window: int = _LIGHT_END_PC_WINDOW,
 ) -> dict[str, Any]:
     """Build event-aligned scalar PC scores where positive means moving toward target.
@@ -630,7 +871,16 @@ def build_target_aligned_pc_waterfall(
         event_indices.append(int(event_idx))
         event_start_times.append(float(start))
         event_end_times.append(float(times[end_idx]))
-        phases.append(phase_for_time(float(start), train_cutoff_frame, rl_start_frame))
+        phases.append(
+            phase_for_time(
+                float(start),
+                train_cutoff_frame,
+                rl_start_frame,
+                rl_end_frame,
+                naive_start_frame,
+                naive_end_frame,
+            )
+        )
         scores.append(aligned)
 
     if scores:
@@ -707,14 +957,26 @@ def add_light_rectangles(
     row: int,
     train_cutoff_frame: float,
     rl_start_frame: float,
+    rl_end_frame: float,
+    naive_start_frame: float | None = None,
+    naive_end_frame: float | None = None,
 ) -> None:
     xref, yref = subplot_axis_refs(fig, row)
     for start, end in np.asarray(intervals, dtype=np.float32):
-        phase = phase_for_time(float(start), train_cutoff_frame, rl_start_frame)
+        phase = phase_for_time(
+            float(start),
+            train_cutoff_frame,
+            rl_start_frame,
+            rl_end_frame,
+            naive_start_frame,
+            naive_end_frame,
+        )
         if phase == "train/pre-RL":
             color = "rgba(245, 158, 11, 0.16)"
         elif phase == "RL test":
             color = "rgba(220, 38, 38, 0.13)"
+        elif phase == "naive baseline":
+            color = "rgba(5, 150, 105, 0.13)"
         else:
             color = "rgba(100, 116, 139, 0.08)"
         fig.add_shape(
@@ -794,43 +1056,81 @@ def configure_per_subplot_legends(fig: go.Figure) -> dict[str, Any]:
 
 
 def metric_values(event_rows: list[dict[str, Any]]) -> dict[str, Any]:
-    rl_delta = np.asarray(
-        [
-            row["improvement_before_to_after"]
-            for row in event_rows
-            if row.get("phase") == "RL test"
-        ],
-        dtype=np.float32,
-    )
-    rl_delta = rl_delta[np.isfinite(rl_delta)]
-    if rl_delta.size == 0:
-        return {
-            "definition": "Delta_i = distance_before - distance_after",
-            "rl_event_count": 0,
-            "rl_mean_improvement": None,
-            "rl_positive_improvement_ratio": None,
-        }
-    return {
+    metrics: dict[str, Any] = {
         "definition": "Delta_i = distance_before - distance_after",
-        "rl_event_count": int(rl_delta.size),
-        "rl_mean_improvement": float(np.mean(rl_delta)),
-        "rl_positive_improvement_ratio": float(np.mean(rl_delta > 0)),
-        "rl_improvement_std": float(np.std(rl_delta)),
     }
+    for prefix, phase in POLICY_PHASES.items():
+        delta = np.asarray(
+            [
+                row["improvement_before_to_after"]
+                for row in event_rows
+                if row.get("phase") == phase
+            ],
+            dtype=np.float32,
+        )
+        delta = delta[np.isfinite(delta)]
+        metrics[f"{prefix}_event_count"] = int(delta.size)
+        if delta.size == 0:
+            metrics[f"{prefix}_mean_improvement"] = None
+            metrics[f"{prefix}_positive_improvement_ratio"] = None
+            metrics[f"{prefix}_improvement_std"] = None
+            continue
+        metrics[f"{prefix}_mean_improvement"] = float(np.mean(delta))
+        metrics[f"{prefix}_positive_improvement_ratio"] = float(np.mean(delta > 0))
+        metrics[f"{prefix}_improvement_std"] = float(np.std(delta))
+    return metrics
+
+
+def add_discounted_returns_to_metrics(
+    metrics: dict[str, Any],
+    phases: np.ndarray,
+    improvement_h: np.ndarray,
+    light: np.ndarray,
+) -> None:
+    gated_reward = np.where(
+        (light > 0.5) & np.isfinite(improvement_h), improvement_h, 0.0
+    )
+    for prefix, phase in POLICY_PHASES.items():
+        idx = np.flatnonzero((phases == phase) & np.isfinite(gated_reward))
+        if idx.size > 0:
+            t0 = int(idx[0])
+            discounts = np.power(_train_cfg.gamma, (idx - t0).astype(np.float64))
+            discounted_return = float(np.sum(gated_reward[idx] * discounts))
+            discounted_return_avg = discounted_return / float(idx.size)
+        else:
+            discounted_return = 0.0
+            discounted_return_avg = 0.0
+        metrics[f"{prefix}_discounted_return"] = discounted_return
+        metrics[f"{prefix}_discounted_return_avg"] = discounted_return_avg
+        metrics[f"{prefix}_discounted_return_frames"] = int(idx.size)
 
 
 def metric_line(metrics: dict[str, Any]) -> str:
     mean_improvement = metrics.get("rl_mean_improvement")
     positive_ratio = metrics.get("rl_positive_improvement_ratio")
     disc_return = metrics.get("rl_discounted_return")
+    parts: list[str] = []
     if mean_improvement is None or positive_ratio is None:
-        return "RL positive improvement ratio=N/A; RL mean improvement=N/A"
-    parts = [
-        f"RL positive improvement ratio={positive_ratio:.1%}",
-        f"RL mean improvement={mean_improvement:.4f}",
-    ]
+        parts.append("RL positive improvement ratio=N/A; RL mean improvement=N/A")
+    else:
+        parts.extend(
+            [
+                f"RL positive improvement ratio={positive_ratio:.1%}",
+                f"RL mean improvement={mean_improvement:.4f}",
+            ]
+        )
     if disc_return is not None:
         parts.append(f"RL discounted return={disc_return:.4f}")
+    naive_mean = metrics.get("naive_mean_improvement")
+    naive_positive = metrics.get("naive_positive_improvement_ratio")
+    naive_disc = metrics.get("naive_discounted_return")
+    if naive_mean is not None and naive_positive is not None:
+        parts.append(f"naive positive improvement ratio={naive_positive:.1%}")
+        parts.append(f"naive mean improvement={naive_mean:.4f}")
+    elif int(metrics.get("naive_event_count") or 0) == 0:
+        parts.append("naive metrics=N/A")
+    if naive_disc is not None and int(metrics.get("naive_discounted_return_frames") or 0) > 0:
+        parts.append(f"naive discounted return={naive_disc:.4f}")
     return "; ".join(parts)
 
 
@@ -849,9 +1149,63 @@ def metric_title_lines(metrics: dict[str, Any]) -> str:
             f"RL discounted return: {disc_return:.4f}  |  "
             f"avg: {disc_return_avg:.4f}"
         )
+    naive_mean = metrics.get("naive_mean_improvement")
+    naive_positive = metrics.get("naive_positive_improvement_ratio")
+    naive_disc = metrics.get("naive_discounted_return")
+    naive_disc_avg = metrics.get("naive_discounted_return_avg")
+    if naive_mean is not None:
+        lines.append(f"Naive improvement mean: {naive_mean:.4f}")
+    if naive_positive is not None:
+        lines.append(f"Naive positive improvement ratio: {naive_positive:.1%}")
+    if (
+        naive_disc is not None
+        and naive_disc_avg is not None
+        and int(metrics.get("naive_discounted_return_frames") or 0) > 0
+    ):
+        lines.append(
+            f"Naive discounted return: {naive_disc:.4f}  |  "
+            f"avg: {naive_disc_avg:.4f}"
+        )
     if not lines:
         return "RL improvement mean: N/A<br>RL positive improvement ratio: N/A"
     return "<br>".join(lines)
+
+
+def policy_metrics(metrics: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "rl": {
+            "phase": "RL test",
+            "event_count": metrics.get("rl_event_count"),
+            "mean_improvement": metrics.get("rl_mean_improvement"),
+            "positive_improvement_ratio": metrics.get("rl_positive_improvement_ratio"),
+            "improvement_std": metrics.get("rl_improvement_std"),
+            "discounted_return": metrics.get("rl_discounted_return"),
+            "discounted_return_avg": metrics.get("rl_discounted_return_avg"),
+            "discounted_return_frames": metrics.get("rl_discounted_return_frames"),
+        },
+        "naive": {
+            "phase": "naive baseline",
+            "event_count": metrics.get("naive_event_count"),
+            "mean_improvement": metrics.get("naive_mean_improvement"),
+            "positive_improvement_ratio": metrics.get("naive_positive_improvement_ratio"),
+            "improvement_std": metrics.get("naive_improvement_std"),
+            "discounted_return": metrics.get("naive_discounted_return"),
+            "discounted_return_avg": metrics.get("naive_discounted_return_avg"),
+            "discounted_return_frames": metrics.get("naive_discounted_return_frames"),
+        },
+    }
+
+
+def format_policy_windows(
+    rl_start_frame: float,
+    rl_end_frame: float,
+    naive_start_frame: float | None,
+    naive_end_frame: float | None,
+) -> str:
+    parts = [f"RL inference frames {rl_start_frame:.0f}-{rl_end_frame:.0f}"]
+    if naive_start_frame is not None and naive_end_frame is not None:
+        parts.append(f"naive baseline frames {naive_start_frame:.0f}-{naive_end_frame:.0f}")
+    return "; ".join(parts)
 
 
 def build_summary(
@@ -866,17 +1220,28 @@ def build_summary(
     training_frames: int,
     train_cutoff_frame: float,
     rl_start_frame: float,
+    rl_end_frame: float,
+    naive_start_frame: float | None,
+    naive_end_frame: float | None,
     boundary_metadata: dict[str, Any],
     event_rows: list[dict[str, Any]],
     lag_data: dict[str, Any],
+    metrics: dict[str, Any],
+    analysis_metadata: dict[str, Any],
     dist: np.ndarray,
     improvement_h: np.ndarray,
     light: np.ndarray,
 ) -> dict[str, Any]:
-    phases = phase_array(times, train_cutoff_frame, rl_start_frame)
-    metrics = metric_values(event_rows)
+    phases = phase_array(
+        times,
+        train_cutoff_frame,
+        rl_start_frame,
+        rl_end_frame,
+        naive_start_frame,
+        naive_end_frame,
+    )
     events_by_phase: dict[str, Any] = {}
-    for phase in ("train/pre-RL", "gap", "RL test"):
+    for phase in PHASE_ORDER:
         rows = [row for row in event_rows if row["phase"] == phase]
         improvements = np.asarray(
             [row["improvement_before_to_after"] for row in rows], dtype=np.float32
@@ -891,7 +1256,7 @@ def build_summary(
         }
 
     distance_by_phase: dict[str, Any] = {}
-    for phase in ("train/pre-RL", "gap", "RL test"):
+    for phase in PHASE_ORDER:
         values = dist[phases == phase]
         values = values[np.isfinite(values)]
         distance_by_phase[phase] = {
@@ -902,20 +1267,7 @@ def build_summary(
         }
 
     improvement_values = improvement_h[np.isfinite(improvement_h)]
-
-    # Discounted return over RL test period
-    action_mask = light > 0.5
-    gated_reward = np.where(action_mask & np.isfinite(improvement_h), improvement_h, 0.0)
-    rl_ret_mask = phases == "RL test"
-    rl_ret_idx = np.flatnonzero(rl_ret_mask & np.isfinite(gated_reward))
-    if rl_ret_idx.size > 0:
-        t0 = int(rl_ret_idx[0])
-        discounts = np.power(_train_cfg.gamma, (rl_ret_idx - t0).astype(np.float64))
-        disc_return = float(np.sum(gated_reward[rl_ret_idx] * discounts))
-        disc_return_avg = disc_return / float(rl_ret_idx.size)
-    else:
-        disc_return = 0.0
-        disc_return_avg = 0.0
+    policy_metric_values = policy_metrics(metrics)
 
     return {
         "summary": {
@@ -924,19 +1276,26 @@ def build_summary(
             "output_html": html_out,
             "summary_json": json_out,
             "signal_source": _train_cfg.signal_source,
-            "signal_field": _SIGNAL_FIELD,
+            "signal_field": analysis_metadata.get("signal_field", _SIGNAL_FIELD),
+            "analysis_space": analysis_metadata,
             "target_mode": _train_cfg.target_mode,
             "pca_dim": _train_cfg.pca_dim,
             "stack_frames": _train_cfg.stack_frames,
             "training_frames": int(training_frames),
             "train_cutoff_frame": float(train_cutoff_frame),
             "rl_test_start_frame": float(rl_start_frame),
+            "rl_test_end_frame": float(rl_end_frame),
+            "rl_inference_start_frame": float(rl_start_frame),
+            "rl_inference_end_frame": float(rl_end_frame),
+            "naive_baseline_start_frame": naive_start_frame,
+            "naive_baseline_end_frame": naive_end_frame,
             "closed_loop_frames": int(times.shape[0]),
             "time_range": [float(times[0]), float(times[-1])],
             "neurons": int(ids.shape[0]),
             "neuron_ids": ids.astype(int).tolist(),
             "target_sample_count": target_metadata.get("target_sample_count"),
             "key_metrics": metrics,
+            "policy_metrics": policy_metric_values,
             "boundary_metadata": boundary_metadata,
             "events": events_by_phase,
             "distance": distance_by_phase,
@@ -946,9 +1305,17 @@ def build_summary(
             },
             "discounted_return": {
                 "definition": f"G = sum gamma^t * r_t, gamma={_train_cfg.gamma}, action-gated",
-                "cumulative": disc_return,
-                "average_per_frame": disc_return_avg,
-                "rl_test_frames": int(rl_ret_idx.size) if rl_ret_idx.size > 0 else 0,
+                "cumulative": metrics.get("rl_discounted_return"),
+                "average_per_frame": metrics.get("rl_discounted_return_avg"),
+                "rl_test_frames": metrics.get("rl_discounted_return_frames"),
+                "by_policy": {
+                    key: {
+                        "cumulative": value.get("discounted_return"),
+                        "average_per_frame": value.get("discounted_return_avg"),
+                        "frames": value.get("discounted_return_frames"),
+                    }
+                    for key, value in policy_metric_values.items()
+                },
             },
             "pca_explained_variance_percent": (
                 pca.explained_variance_ratio_[:_train_cfg.pca_dim].astype(np.float32) * 100.0
@@ -960,10 +1327,12 @@ def build_summary(
         "notes": [
             "Delta_i is distance_before - distance_after for each light event.",
             "RL mean improvement is the average Delta_i over RL test events.",
+            "Naive mean improvement is the average Delta_i over naive baseline events.",
             "RL positive improvement ratio is the fraction of RL test events with Delta_i > 0.",
+            "Naive positive improvement ratio is the fraction of naive baseline events with Delta_i > 0.",
             "Training data is the first training_frames frames of the same full-flow H5 file.",
-            "Target mode post_light_mean uses valid stacked states "
-            "1..3 frames after training light-on frames.",
+            "When model artifacts are available, PCA and target are loaded from the training run; "
+            "otherwise the local legacy target uses valid stacked states 1..3 frames after training light-on frames.",
         ],
     }
 
@@ -977,6 +1346,7 @@ def build_html(
     target_shifted: np.ndarray,
     pc_offsets: np.ndarray,
     pca_variance_percent: np.ndarray,
+    full_data_pca_variance_percent: np.ndarray,
     light: np.ndarray,
     pop_mean: np.ndarray,
     dist: np.ndarray,
@@ -985,6 +1355,9 @@ def build_html(
     intervals: np.ndarray,
     train_cutoff_frame: float,
     rl_start_frame: float,
+    rl_end_frame: float,
+    naive_start_frame: float | None,
+    naive_end_frame: float | None,
     event_rows: list[dict[str, Any]],
     lag_data: dict[str, Any],
     metrics: dict[str, Any],
@@ -1013,7 +1386,7 @@ def build_html(
             "Lag sweep: mean distance to target after light start",
             "Lag sweep: improvement from pre-light baseline",
             "Distance to target over time",
-            "Per-event improvement for data collection and RL inference",
+            "Per-event improvement by policy window",
             "Before vs after event distance",
             "Population activity and light intervals",
             "Light-end aligned delta PC score trajectories",
@@ -1024,9 +1397,22 @@ def build_html(
     )
 
     for row in (1, 5, 6, 8):
-        add_light_rectangles(fig, intervals, row, train_cutoff_frame, rl_start_frame)
-        add_phase_vline(fig, train_cutoff_frame, row, "training", "#f59e0b")
-        add_phase_vline(fig, rl_start_frame, row, "inference", "#dc2626")
+        add_light_rectangles(
+            fig,
+            intervals,
+            row,
+            train_cutoff_frame,
+            rl_start_frame,
+            rl_end_frame,
+            naive_start_frame,
+            naive_end_frame,
+        )
+        add_phase_vline(fig, train_cutoff_frame, row, "training end", "#f59e0b")
+        add_phase_vline(fig, rl_start_frame, row, "RL start", "#dc2626")
+        add_phase_vline(fig, rl_end_frame, row, "RL end", "#dc2626")
+        if naive_start_frame is not None and naive_end_frame is not None:
+            add_phase_vline(fig, naive_start_frame, row, "naive start", "#059669")
+            add_phase_vline(fig, naive_end_frame, row, "naive end", "#059669")
 
     for pc_idx in range(_train_cfg.pca_dim):
         color = PC_COLORS[pc_idx % len(PC_COLORS)]
@@ -1081,11 +1467,19 @@ def build_html(
             col=1,
         )
 
-    phases = phase_array(times, train_cutoff_frame, rl_start_frame)
+    phases = phase_array(
+        times,
+        train_cutoff_frame,
+        rl_start_frame,
+        rl_end_frame,
+        naive_start_frame,
+        naive_end_frame,
+    )
     for phase, color, size in [
         ("train/pre-RL", "#d97706", 3),
         ("gap", "#475569", 3),
         ("RL test", "#b91c1c", 4),
+        ("naive baseline", "#047857", 4),
     ]:
         mask = phases == phase
         if not mask.any():
@@ -1122,7 +1516,11 @@ def build_html(
     )
 
     lags = np.asarray(lag_data["lags"], dtype=np.float32)
-    for phase, color in [("train/pre-RL", "#d97706"), ("RL test", "#b91c1c")]:
+    for phase, color in [
+        ("train/pre-RL", "#d97706"),
+        ("RL test", "#b91c1c"),
+        ("naive baseline", "#047857"),
+    ]:
         phase_data = lag_data["phases"][phase]
         fig.add_trace(
             go.Scatter(
@@ -1184,7 +1582,7 @@ def build_html(
     )
 
     event_colors = [PHASE_COLORS[row["phase"]] for row in event_rows]
-    for phase in ("train/pre-RL", "gap", "RL test"):
+    for phase in PHASE_ORDER:
         phase_rows = [row for row in event_rows if row["phase"] == phase]
         if not phase_rows:
             continue
@@ -1534,8 +1932,13 @@ def build_html(
             font={"size": 14, "color": "#64748b"},
         )
 
-    variance_line = "Explained variance: " + " | ".join(
-        f"PC{i + 1}={float(v):.1f}%" for i, v in enumerate(pca_variance_percent)
+    variance_line = (
+        "Training variance explained by training PCs: "
+        f"{format_variance_percent(pca_variance_percent)}"
+        f" (sum={float(np.nansum(pca_variance_percent)):.1f}%)"
+        "<br>Full-data variance captured by same training PCs: "
+        f"{format_variance_percent(full_data_pca_variance_percent)}"
+        f" (sum={float(np.nansum(full_data_pca_variance_percent)):.1f}%)"
     )
     fig.add_annotation(
         x=float(times[0]),
@@ -1559,7 +1962,7 @@ def build_html(
                 "Closed-loop target-state and policy-effect report<br>"
                 f"<sup>{metric_title_lines(metrics)}</sup><br>"
                 f"<sup>target={_train_cfg.target_mode}; PCA={_train_cfg.pca_dim}; stack={_train_cfg.stack_frames}; "
-                f"inference starts at frame {rl_start_frame:.0f}</sup>"
+                f"{format_policy_windows(rl_start_frame, rl_end_frame, naive_start_frame, naive_end_frame)}</sup>"
             ),
             "x": 0.02,
             "xanchor": "left",
@@ -1603,9 +2006,9 @@ def build_html(
     fig.update_annotations(font_size=16)
     for annotation in fig.layout.annotations:
         text = str(annotation.text)
-        if text in {"training", "inference", "light end"}:
+        if text in {"training end", "RL start", "RL end", "naive start", "naive end", "light end"}:
             annotation.font.size = 12
-        elif text.startswith("Explained variance:"):
+        elif text.startswith("Training variance explained"):
             annotation.font.size = 13
 
     html_out.parent.mkdir(parents=True, exist_ok=True)
@@ -1634,65 +2037,131 @@ def build_report() -> dict[str, Any]:
     print(f"[analyze] experiment folder: {out_dir}")
     print(f"[analyze] input HTML: {input_html}")
     print(f"[analyze] source H5: {h5_path}")
-    print(f"[analyze] GPU acceleration: {'cupy' if _GPU_AVAILABLE else 'disabled'}")
+    artifact_dir = resolve_model_artifact_dir(out_dir)
+    use_model_artifacts = artifact_dir is not None
+    signal_field = _MODEL_SIGNAL_FIELD if use_model_artifacts else _SIGNAL_FIELD
+    analysis_metadata: dict[str, Any] = {
+        "mode": "training_model_artifacts" if use_model_artifacts else "local_training_pca",
+        "signal_field": signal_field,
+        "model_artifact_dir": artifact_dir,
+    }
 
-    times, ids, signal, intervals = load_signal_matrix(h5_path)
-    training_frames, train_cutoff_frame, rl_start_frame, boundary_metadata = manual_boundaries(
+    print(f"[analyze] GPU acceleration: {'cupy' if _GPU_AVAILABLE else 'disabled'}")
+    if use_model_artifacts:
+        print(f"[analyze] model artifacts: {artifact_dir}")
+
+    times, ids, signal, intervals = load_signal_matrix(h5_path, signal_field=signal_field)
+    (
+        training_frames,
+        train_cutoff_frame,
+        rl_start_frame,
+        rl_end_frame,
+        naive_start_frame,
+        naive_end_frame,
+        boundary_metadata,
+    ) = manual_boundaries(
         times,
         train_cutoff_time=_TRAIN_CUTOFF_TIME,
         rl_start_time=_RL_INFERENCE_START_TIME,
+        rl_end_time=_RL_INFERENCE_END_TIME,
+        naive_start_time=_NAIVE_BASELINE_START_TIME,
+        naive_end_time=_NAIVE_BASELINE_END_TIME,
         stack_frames=_train_cfg.stack_frames,
     )
     print(
         "[analyze] loaded "
         f"{signal.shape[0]} frames x {signal.shape[1]} neurons; "
         f"training_cutoff={train_cutoff_frame:.3f}; "
-        f"inference_start={rl_start_frame:.3f}"
+        f"rl_window=[{rl_start_frame:.3f}, {rl_end_frame:.3f}]"
     )
+    if naive_start_frame is not None and naive_end_frame is not None:
+        print(f"[analyze] naive_window=[{naive_start_frame:.3f}, {naive_end_frame:.3f}]")
 
-    train_signal = signal[:training_frames]
     light = build_light_vector(times, intervals)
     train_light = light[:training_frames]
+    train_signal = signal[:training_frames]
 
-    pca = PCA(n_components=_train_cfg.pca_dim, random_state=0)
-    train_z = pca.fit_transform(train_signal).astype(np.float32)
-    full_z = pca.transform(signal).astype(np.float32)
+    if use_model_artifacts and artifact_dir is not None:
+        artifacts = load_model_artifacts(artifact_dir)
+        pca = artifacts["pca"]
+        signal, align_metadata = align_signal_to_neuron_ids(
+            signal,
+            ids,
+            artifacts["neuron_ids"],
+            pca.mean_,
+        )
+        ids = artifacts["neuron_ids"]
+        train_signal = signal[:training_frames]
+        full_z = pca.transform(signal).astype(np.float32)
+        train_z = full_z[:training_frames]
+        target = artifacts["target"]
+        expected_target_dim = int(_train_cfg.stack_frames * pca.components_.shape[0])
+        if target.shape[0] != expected_target_dim:
+            raise ValueError(
+                "target_state.npy shape does not match stack_frames * pca_dim: "
+                f"{target.shape[0]} vs {expected_target_dim}"
+            )
+        target_metadata = {
+            "target_source": "model_artifacts",
+            "target_artifact": artifact_dir / "target_state.npy",
+            "target_sample_count": None,
+        }
+        analysis_metadata["neuron_alignment"] = align_metadata
+    else:
+        pca = PCA(n_components=_train_cfg.pca_dim, random_state=0)
+        train_z = pca.fit_transform(train_signal).astype(np.float32)
+        full_z = pca.transform(signal).astype(np.float32)
+        train_states = build_stacked_states(train_z, _train_cfg.stack_frames)
+        target, target_metadata = choose_post_light_mean_target(
+            times[:training_frames], train_states, train_light
+        )
 
-    train_states = build_stacked_states(train_z, _train_cfg.stack_frames)
     full_states = build_stacked_states(full_z, _train_cfg.stack_frames)
-    target, target_metadata = choose_post_light_mean_target(
-        times[:training_frames], train_states, train_light
-    )
 
     dist = distance_to_target(full_states, target)
     dist_ma = rolling_mean(dist, _DIST_ROLLING_WINDOW)
     improvement_h = reward_like_improvement(dist, _REWARD_HORIZON)
     pop_mean = np.nanmean(signal, axis=1).astype(np.float32)
 
-    # Discounted return (RL objective: G = sum gamma^t * r_t)
-    gated_reward = np.where(
-        (light > 0.5) & np.isfinite(improvement_h), improvement_h, 0.0
+    phases = phase_array(
+        times,
+        train_cutoff_frame,
+        rl_start_frame,
+        rl_end_frame,
+        naive_start_frame,
+        naive_end_frame,
     )
-    rl_mask = times >= rl_start_frame
-    rl_idx = np.flatnonzero(rl_mask & np.isfinite(gated_reward))
-    if rl_idx.size > 0:
-        t0 = int(rl_idx[0])
-        discounts = np.power(_train_cfg.gamma, (rl_idx - t0).astype(np.float64))
-        rl_discounted_return = float(np.sum(gated_reward[rl_idx] * discounts))
-        rl_discounted_return_avg = rl_discounted_return / float(rl_idx.size)
-    else:
-        rl_discounted_return = 0.0
-        rl_discounted_return_avg = 0.0
-
-    event_rows = event_effect_table(times, intervals, dist, train_cutoff_frame, rl_start_frame)
-    lag_data = lag_sweep_by_phase(times, intervals, dist, train_cutoff_frame, rl_start_frame)
+    event_rows = event_effect_table(
+        times,
+        intervals,
+        dist,
+        train_cutoff_frame,
+        rl_start_frame,
+        rl_end_frame,
+        naive_start_frame,
+        naive_end_frame,
+    )
+    lag_data = lag_sweep_by_phase(
+        times,
+        intervals,
+        dist,
+        train_cutoff_frame,
+        rl_start_frame,
+        rl_end_frame,
+        naive_start_frame,
+        naive_end_frame,
+    )
     metrics = metric_values(event_rows)
-    metrics["rl_discounted_return"] = rl_discounted_return
-    metrics["rl_discounted_return_avg"] = rl_discounted_return_avg
+    add_discounted_returns_to_metrics(metrics, phases, improvement_h, light)
 
     target_matrix = target.reshape(_train_cfg.stack_frames, _train_cfg.pca_dim)
     target_current = target_matrix[-1]
     pc_scores = full_z[:, :_train_cfg.pca_dim]
+    full_data_pca_variance_percent = full_data_variance_explained_by_pcs(
+        signal,
+        pc_scores,
+        pca.mean_,
+    )
     pc_shifted, target_shifted, _pc_centers, pc_offsets, _pc_y_offset = build_pc_waterfall(
         pc_scores, target_current
     )
@@ -1710,6 +2179,9 @@ def build_report() -> dict[str, Any]:
         target_current=target_current,
         train_cutoff_frame=train_cutoff_frame,
         rl_start_frame=rl_start_frame,
+        rl_end_frame=rl_end_frame,
+        naive_start_frame=naive_start_frame,
+        naive_end_frame=naive_end_frame,
     )
 
     build_html(
@@ -1721,6 +2193,7 @@ def build_report() -> dict[str, Any]:
         target_shifted=target_shifted,
         pc_offsets=pc_offsets,
         pca_variance_percent=pca_variance_percent,
+        full_data_pca_variance_percent=full_data_pca_variance_percent,
         light=light,
         pop_mean=pop_mean,
         dist=dist,
@@ -1729,6 +2202,9 @@ def build_report() -> dict[str, Any]:
         intervals=intervals,
         train_cutoff_frame=train_cutoff_frame,
         rl_start_frame=rl_start_frame,
+        rl_end_frame=rl_end_frame,
+        naive_start_frame=naive_start_frame,
+        naive_end_frame=naive_end_frame,
         event_rows=event_rows,
         lag_data=lag_data,
         metrics=metrics,
@@ -1748,9 +2224,14 @@ def build_report() -> dict[str, Any]:
         training_frames=training_frames,
         train_cutoff_frame=train_cutoff_frame,
         rl_start_frame=rl_start_frame,
+        rl_end_frame=rl_end_frame,
+        naive_start_frame=naive_start_frame,
+        naive_end_frame=naive_end_frame,
         boundary_metadata=boundary_metadata,
         event_rows=event_rows,
         lag_data=lag_data,
+        metrics=metrics,
+        analysis_metadata=analysis_metadata,
         dist=dist,
         improvement_h=improvement_h,
         light=light,
