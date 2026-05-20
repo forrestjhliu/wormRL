@@ -2,6 +2,7 @@
 # Edit at https://www.toptal.com/developers/gitignore?templates=visualstudiocode
 data/
 outputs/
+thesis/
 scripts/training_data_coll
 
 rl_analysis_outputs/
