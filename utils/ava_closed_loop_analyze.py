@@ -39,15 +39,15 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 # w4 1397.0, 2009.0
 # w5 1270.0, 1770.0
 
-_EXPERIMENT_PATH = PROJECT_ROOT / r"outputs\20260518\post_analyze_full_20260518_18-54-05\data_loader_saved.h5"
-_MODEL_ARTIFACTS_DIR = None  # None means use the experiment folder if artifacts exist.
-_ALLOW_LOCAL_TARGET_FALLBACK = False  # Keep False to guarantee the trained AVA target is used.
-_AVA_ID = None  # Set manually, e.g. 47. Must match the stable neuron ID used for target_mode=ava.
-_TRAIN_CUTOFF_TIME = 1830.0
-_RL_INFERENCE_START_TIME = 2000.0
-_RL_INFERENCE_END_TIME = 2440  # None means the final frame in the H5 file.
-_NAIVE_BASELINE_START_TIME = 2800
-_NAIVE_BASELINE_END_TIME = 3650
+_EXPERIMENT_PATH = PROJECT_ROOT / r"outputs\closed_loop_data\post_analyze_full_20260519_21-59-46\data_loader_saved.h5"
+_MODEL_ARTIFACTS_DIR = PROJECT_ROOT / r"outputs\closed_loop_data\post_analyze_train_20260519_21-59-46"
+_ALLOW_LOCAL_TARGET_FALLBACK = True  # Match analyze_closed_loop.py behavior when no trained AVA scalar target exists.
+_AVA_ID = 3  # Set manually, e.g. 47. Must match the stable neuron ID used for target_mode=ava.
+_TRAIN_CUTOFF_TIME = 1209
+_RL_INFERENCE_START_TIME = 2516
+_RL_INFERENCE_END_TIME = 3329  # None means the final frame in the H5 file.
+_NAIVE_BASELINE_START_TIME = 3985
+_NAIVE_BASELINE_END_TIME = 4073
 
 # Analysis-specific constants (not in TrainConfig)
 _SIGNAL_FIELD = "smoothed_signals"
@@ -155,7 +155,11 @@ class ArtifactPCA:
         ).reshape(-1)
 
     def transform(self, signal: np.ndarray) -> np.ndarray:
-        return (np.asarray(signal, dtype=np.float32) - self.mean_) @ self.components_.T
+        centered = np.asarray(signal, dtype=np.float32) - self.mean_
+        return np.stack(
+            [np.sum(centered * component.reshape(1, -1), axis=1) for component in self.components_],
+            axis=1,
+        ).astype(np.float32)
 
 
 def has_model_artifacts(folder: Path) -> bool:
@@ -300,18 +304,19 @@ def load_ava_target_value(
 ) -> tuple[float, dict[str, Any]]:
     if artifact_dir is not None and (artifact_dir / "target_state.npy").exists():
         target = np.load(artifact_dir / "target_state.npy").astype(np.float32).reshape(-1)
-        if target.shape[0] != 1:
+        if target.shape[0] == 1:
+            return float(target[0]), {
+                "target_mode": "ava",
+                "target_source": "model_artifacts",
+                "target_artifact": artifact_dir / "target_state.npy",
+                "target_value_z": float(target[0]),
+                "target_sample_count": None,
+            }
+        if not _ALLOW_LOCAL_TARGET_FALLBACK:
             raise ValueError(
                 "AVA analysis requires a scalar target_state.npy saved from target_mode=ava; "
                 f"got shape={target.shape}."
             )
-        return float(target[0]), {
-            "target_mode": "ava",
-            "target_source": "model_artifacts",
-            "target_artifact": artifact_dir / "target_state.npy",
-            "target_value_z": float(target[0]),
-            "target_sample_count": None,
-        }
 
     if not _ALLOW_LOCAL_TARGET_FALLBACK:
         raise FileNotFoundError(
@@ -351,9 +356,12 @@ def finite_corr(x: np.ndarray, y: np.ndarray) -> float:
         return float("nan")
     x_sel = x_arr[finite]
     y_sel = y_arr[finite]
-    if float(np.nanstd(x_sel)) <= 1e-8 or float(np.nanstd(y_sel)) <= 1e-8:
+    x_centered = x_sel - float(np.nanmean(x_sel))
+    y_centered = y_sel - float(np.nanmean(y_sel))
+    denom = float(np.sqrt(np.sum(x_centered * x_centered) * np.sum(y_centered * y_centered)))
+    if denom <= 1e-8:
         return float("nan")
-    return float(np.corrcoef(x_sel, y_sel)[0, 1])
+    return float(np.sum(x_centered * y_centered) / denom)
 
 
 def ava_pc_diagnostics(
@@ -2270,7 +2278,7 @@ def build_report() -> dict[str, Any]:
         "signal_field": signal_field,
         "model_artifact_dir": artifact_dir,
         "ava_id": ava_id,
-        "distance_definition": "abs(AVA_z - trained_AVA_target_z)",
+        "distance_definition": "abs(AVA_z - AVA_target_z)",
     }
 
     print(f"[ava-analyze] GPU acceleration: {'cupy' if _GPU_AVAILABLE else 'disabled'}")
@@ -2325,9 +2333,11 @@ def build_report() -> dict[str, Any]:
         if target_neuron_stats is not None and "ava_id" in target_neuron_stats:
             stats_ava_id = int(target_neuron_stats["ava_id"])
             if stats_ava_id != ava_id:
-                raise ValueError(
-                    f"_AVA_ID={ava_id} does not match training artifact ava_id={stats_ava_id}."
-                )
+                if not _ALLOW_LOCAL_TARGET_FALLBACK:
+                    raise ValueError(
+                        f"_AVA_ID={ava_id} does not match training artifact ava_id={stats_ava_id}."
+                    )
+                target_neuron_stats = None
     else:
         pca = PCA(n_components=_train_cfg.pca_dim, random_state=0)
         train_z = pca.fit_transform(train_signal).astype(np.float32)

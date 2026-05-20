@@ -38,7 +38,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 # w4 1397.0, 2009.0
 # w5 1270.0, 1770.0
 
-_EXPERIMENT_PATH = PROJECT_ROOT / r"outputs\20260518\post_analyze_full_20260518_18-54-05\data_loader_saved.h5"
+_EXPERIMENT_PATH = PROJECT_ROOT / r"outputs\closed_loop_data\post_analyze_full_20260518_18-54-05\data_loader_saved.h5"
 _MODEL_ARTIFACTS_DIR = None  # None means use the experiment folder if artifacts exist.
 _TRAIN_CUTOFF_TIME = 1830.0
 _RL_INFERENCE_START_TIME = 2000.0

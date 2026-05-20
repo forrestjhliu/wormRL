@@ -1,0 +1,23 @@
+% !TeX root = ../main.tex
+
+\ustcsetup{
+  keywords  = {闭环控制；强化学习；AVA目标；线虫},
+  keywords* = {Closed-loop Control; Reinforcement Learning; AVA Target; C. elegans},
+}
+
+\begin{abstract}
+线虫神经活动的闭环调控要求系统能够根据实时观测到的神经状态自适应地选择干预动作。传统开环实验和固定规则策略难以充分利用高维时序信号中的动态信息。围绕这一问题，本文设计并实现了一套基于强化学习的线虫闭环控制框架，用于将历史观测和干预记录转化为可在线部署的决策策略。
+
+本文构建了从实验数据到强化学习状态空间的数据处理流程，包括时间对齐、缺失值处理、信号降噪、低维状态表示和短时历史堆叠；并在保留原有PCA目标状态定义的基础上，进一步将AVA神经元的标准化活动定义为主要控制目标。系统实现了离线策略学习、集成推理、实时消息接收、在线神经元ID对齐、AVA特征重建、动作推理和结果记录等模块，同时建立了覆盖训练稳定性、离线策略选择和AVA闭环效果分析的评估流程。
+
+本文以AVA目标闭环控制为主线，围绕目标定义、奖励构造、离线SAC训练、ZMQ在线推理和逐事件效果分析组织实验流程，并保留早期PCA目标实验作为方法演化的对照。结果表明，该框架能够连接数据处理、策略学习、在线推理和实验分析，为后续开展线虫自适应闭环控制实验提供可复现的工程基础和方法参考。
+
+\end{abstract}
+
+\begin{abstract*}
+Closed-loop regulation of neural activity in \textit{C. elegans} requires a system to adapt intervention decisions according to real-time neural states. Conventional open-loop experiments and hand-crafted rules are limited in their ability to exploit high-dimensional temporal signals. To address this problem, this thesis designs and implements a reinforcement-learning-based closed-loop control framework for \textit{C. elegans}, aiming to transform historical observation-intervention records into deployable online decision policies.
+
+The framework builds a data-processing pipeline from experimental recordings to reinforcement learning states, including temporal alignment, missing-value handling, signal denoising, low-dimensional state representation, and short-history stacking. In addition to retaining the original PCA-space target-state definition, this thesis defines the standardized activity of the AVA neuron as the main control target. The system implements offline policy learning, ensemble inference, real-time message reception, online neuron-ID alignment, AVA feature reconstruction, action inference, and result logging, together with an evaluation workflow for training stability, offline policy selection, and AVA-target closed-loop effect analysis.
+
+The thesis is organized around AVA-target closed-loop control, covering target definition, reward construction, offline SAC training, ZMQ-based online inference, and event-level effect analysis, while retaining earlier PCA-target experiments as methodological comparisons. The results show that the proposed framework connects data processing, policy learning, online inference, and experimental analysis, providing a reproducible engineering foundation and methodological reference for adaptive closed-loop control in \textit{C. elegans}.
+\end{abstract*}

@@ -1,0 +1,206 @@
+\chapter{闭环控制系统}
+
+\section{系统总体架构}
+
+WormRL面向线虫闭环光遗传学实验，目标是在神经活动实时输入的条件下输出二值光刺激动作。系统由四个层次组成：数据读取层、状态构建层、强化学习训练层和闭环推理层。
+
+数据读取层负责从历史实验文件中解析神经活动、神经元ID、时间戳和光刺激区间。状态构建层负责完成信号降噪、缺失值处理、PCA降维、AVA标量特征构造和帧堆叠。强化学习训练层以离线SAC集成训练为主，并保留在线DQN模块作为补充实现。闭环推理层则通过ZMQ接收实时帧数据，完成在线特征投影和AVA神经元对齐，并输出是否施加光刺激的动作。
+
+从代码实现角度看，主要模块包括：
+\begin{itemize}
+    \item \texttt{sac/data\_utils.py}：H5数据读取、状态构建、目标状态选择、奖励计算和在线特征投影；
+    \item \texttt{sac/train\_sac.py}：离线SAC集成训练、伪奖励评估、早停和最佳检查点保存；
+    \item \texttt{sac/mainline\_replay.py}：从H5生成ZMQ消息、按时间切分训练与测试、离线训练后逐帧回放推理；
+    \item \texttt{sac/zmq\_closed\_loop.py}：SAC策略的ZMQ闭环推理工作流；
+    \item \texttt{online/online\_trainer.py}：在线Dueling Double DQN训练循环；
+    \item \texttt{online/metrics.py}：在线训练日志、伪奖励评估和收敛性指标。
+\end{itemize}
+
+\section{生物技术基础}
+
+\subsection{钙成像技术}
+
+钙成像（Calcium Imaging）是监测神经元活动的重要光学技术\cite{grienberger2012imaging}。其原理基于神经元活动与胞内钙离子浓度（$[\mathrm{Ca}^{2+}]$）变化之间的关系：当神经元活动增强时，胞内钙离子浓度通常会随之升高。通过引入基因编码的钙指示剂（Genetically Encoded Calcium Indicator, GECI），如GCaMP系列蛋白\cite{chen2013ultrasensitive}，可以将钙离子浓度变化转化为荧光强度变化。GCaMP蛋白由绿色荧光蛋白（GFP）的变体、钙调蛋白（Calmodulin）和钙调蛋白结合肽（M13）组成。我们使用GCaMP8f荧光蛋白\cite{zhang2023fast}。当$[\mathrm{Ca}^{2+}]$升高时，钙离子与钙调蛋白结合，引起蛋白质构象变化，使荧光强度增强。
+
+在实际实验中，通常使用双通道或多通道荧光记录：
+\begin{itemize}
+    \item \textbf{绿色通道（Green）}：GCaMP荧光信号，依赖钙离子浓度，反映神经活动强度；
+    \item \textbf{红色通道（Red）}：共表达的红色荧光蛋白，我们使用CyOFP\cite{chu2016non}，作为相对稳定的内参信号；
+    \item \textbf{比率通道（Ratio）}：绿色通道与红色通道的比值，可部分消除运动伪影、光漂白和表达水平差异等共模噪声。
+\end{itemize}
+
+典型线虫全脑钙成像实验使用高速共聚焦显微镜或光片显微镜，以约30 Hz帧率对线虫头部进行三维或二维时间序列成像。每一帧图像经过神经元分割和荧光提取后，可表示为向量$\mathbf{f}_t \in \mathbb{R}^N$，其中$N$为可识别神经元数量，$t = 1,2,\ldots,T$为时间帧索引。
+
+\subsection{光遗传学刺激}
+
+光遗传学（Optogenetics）利用光敏离子通道或光敏蛋白调节神经元活动\cite{boyden2005millisecond,deisseroth2011optogenetics}。在实验中，可以通过转基因技术在线虫特定神经元中表达光敏蛋白，我们使用ChrimsonS169A蛋白\cite{klapoetke2014independent}。当特定波长的光照射表达该蛋白的神经元时，光敏通道开放，离子流动改变膜电位，并进一步调节神经元活动。
+
+光刺激序列记录为二值信号：
+\begin{equation}
+    e_t =
+    \begin{cases}
+        1, & \text{第}t\text{帧处于光照期}, \\
+        0, & \text{其他}.
+    \end{cases}
+\end{equation}
+该信号可以从实验记录的光照区间转换得到。在强化学习框架中，$e_t$既可以作为离线训练数据中的记录动作$a_t^{\mathrm{rec}}$，也可以作为构造经验回放缓冲区的行为数据来源。
+
+\subsection{线虫品系}
+
+为在ASH感觉神经元中实现特异性的光遗传学操控，本实验采用转基因线虫品系，其携带的遗传构件为\texttt{Psra-6::ChrimsonS169A::Lin44::EGFP}。该构件以\textit{sra-6}启动子驱动表达，将转录严格限制在ASH神经元中\cite{troemel1995divergent}。编码区包含光敏离子通道ChrimsonS169A，后接Lin44序列与增强型绿色荧光蛋白（EGFP）的融合编码框，其中EGFP作为报告基因用于筛选阳性个体并确认表达模式。上述质粒通过显微注射导入线虫生殖腺，以获得稳定遗传的染色体外阵列转基因品系。在闭环光遗传学实验中，该品系与表达GCaMP8f钙指示剂的神经元共同使用，实现对ASH神经元的定时光照激活，同时通过全脑钙成像记录神经活动响应。
+
+需要区分光遗传学刺激对象和强化学习控制目标。刺激对象由转基因表达模式和硬件光路决定；本文当前算法主线中的目标变量则选择为AVA神经元活动。也就是说，策略并不把“全脑PCA状态整体接近某一平均状态”作为唯一目标，而是重点学习何时施加刺激能够使在线观测到的AVA活动接近预先定义的目标水平。该选择使目标具有明确神经元来源，但也意味着本文的目标只描述AVA这一标量活动，不应被解释为完整行为状态或全脑状态的充分表征。
+
+\section{数据处理}
+
+\subsection{数据格式}
+
+本文使用的历史实验数据主要保存为\texttt{h5}格式。该文件包含不同信号通道的数据表，例如绿色通道、红色通道和比率通道。每个通道通常位于如下路径：
+\begin{center}
+    \texttt{dataframes/source/ori\_dataframe/table}
+\end{center}
+其中\texttt{source}可以为\texttt{green}、\texttt{red}或\texttt{ratio}。数据表中主要字段包括时间戳\texttt{time}、神经元编号\texttt{id}和荧光信号\texttt{all\_raw\_signals}。
+
+光刺激区间保存在：
+\begin{center}
+    \texttt{highlight\_data/light\_on\_interval\_in\_volume}
+\end{center}
+该字段记录每次光照的起止时间，系统据此生成前文定义的二值光刺激序列$e_t$。
+
+钙成像数据首先被整理为时间主序矩阵：
+\begin{equation}
+    \mathbf{F}\in\mathbb{R}^{T\times N},
+\end{equation}
+其中$T$为时间帧数，$N$为有效神经元数量。对于\texttt{h5}格式，系统先提取所有有效神经元ID和时间戳，再将每一条记录填入对应的时间和神经元列。无效ID、非有限值或缺失信号会被排除或暂时标记为NaN。
+
+默认训练信号源为绿色通道\texttt{green}。绿色通道对应GCaMP钙信号，能够反映神经活动强度。红色通道可作为参考通道，比率通道则可以部分抵消运动和表达量差异。系统保留三种通道选择，以便在不同实验条件下比较信号源对策略学习的影响。
+
+\subsection{缺失值处理与降噪}
+
+真实钙成像数据中常存在缺失值、离群点和短时噪声。WormRL采用两类处理方式。
+
+\textbf{缺失值处理。} 离线PCA训练前，若某个神经元在某些帧缺失，系统使用该神经元的列均值填充；若整列均值不可用，则填充为0。在线ZMQ推理中，系统根据神经元ID对齐实时帧和离线特征空间，对于实时帧缺失的离线神经元，支持\texttt{carry}、\texttt{mean}和\texttt{zero}三种填充策略。默认\texttt{carry}策略使用上一帧有效值；若上一帧也不可用，则退回到PCA均值。
+
+\textbf{时间序列降噪。} 离线训练默认启用Median滤波和Savitzky-Golay滤波\cite{savitzky1964smoothing}。Median滤波核大小默认为7帧，用于抑制瞬时离群噪声；Savitzky-Golay窗口默认为11帧，多项式阶数为3，用于平滑时间序列同时保留局部趋势。在线场景中，\texttt{OnlineFeatureProjector}维护滚动缓冲区，每次新帧到达后对缓冲区进行批量降噪，并用降噪后的最近帧重新构造PCA历史。
+
+\subsection{PCA降维与帧堆叠}
+
+由于每一帧神经活动包含多个神经元的荧光值，直接使用原始信号作为状态会导致维度较高且噪声较强。WormRL使用主成分分析（Principal Component Analysis, PCA）\cite{jolliffe2002principal}将单帧神经活动投影到低维空间：
+\begin{equation}
+    \mathbf{z}_t
+    =
+    (\mathbf{f}_t-\boldsymbol{\mu})\mathbf{W}^{\top},
+    \quad
+    \mathbf{W}\in\mathbb{R}^{D_{\mathrm{PCA}}\times N}.
+\end{equation}
+其中$\boldsymbol{\mu}$为训练集均值，$\mathbf{W}$为PCA主成分矩阵。当前离线SAC默认使用$D_{\mathrm{PCA}}=10$；早期消融实验曾比较$D_{\mathrm{PCA}}=4,6,8,10,12$等设置。在线DQN模块保留独立配置，二者均可通过配置修改。
+
+神经活动具有明显时间依赖性，仅使用单帧状态会丢失短期动态信息。因此系统将连续$K$帧PCA表示拼接为状态向量：
+\begin{equation}
+    s_t =
+    \operatorname{vec}
+    ([\mathbf{z}_{t-K+1},\mathbf{z}_{t-K+2},\ldots,\mathbf{z}_{t}])
+    \in \mathbb{R}^{K D_{\mathrm{PCA}}}.
+\end{equation}
+当前默认$K=\texttt{int}(3\times\mathrm{fps})$。在本文当前1 fps配置下，$K=3$，因此不含AVA标量时离线SAC默认状态维度为$10\times 3=30$。前$K-1$帧由于历史不足，被标记为无效状态并从训练或评估中排除。
+
+在AVA目标模式下，系统额外提取稳定神经元ID \texttt{ava\_id}对应的单神经元荧光序列。设该神经元在训练数据中的原始活动为$x_t^{\mathrm{AVA}}$，训练段均值和标准差为$\mu_{\mathrm{AVA}}$和$\sigma_{\mathrm{AVA}}$，则标准化AVA活动定义为
+\begin{equation}
+    u_t^{\mathrm{AVA}}
+    =
+    \frac{x_t^{\mathrm{AVA}}-\mu_{\mathrm{AVA}}}{\sigma_{\mathrm{AVA}}+\epsilon}.
+\end{equation}
+实际实现中若$\sigma_{\mathrm{AVA}}$不可用或过小，则退回为1，以避免数值不稳定。AVA模式的单帧特征不是只使用AVA，而是将AVA标量放在PCA特征之前：
+\begin{equation}
+    \tilde{\mathbf{z}}_t
+    =
+    [u_t^{\mathrm{AVA}},\mathbf{z}_t]
+    \in \mathbb{R}^{1+D_{\mathrm{PCA}}}.
+\end{equation}
+随后仍按时间拼接得到
+\begin{equation}
+    s_t^{\mathrm{AVA}}
+    =
+    \operatorname{vec}
+    ([\tilde{\mathbf{z}}_{t-K+1},\ldots,\tilde{\mathbf{z}}_t])
+    \in \mathbb{R}^{K(1+D_{\mathrm{PCA}})}.
+\end{equation}
+这样做的目的有两点：第一，策略仍可利用全脑PCA状态提供的背景信息；第二，奖励距离和在线诊断可以直接读取当前帧AVA标准化活动，而不需要从PCA空间间接解释单神经元变化。
+在当前$D_{\mathrm{PCA}}=10$、$K=3$设置下，AVA目标模式的状态维度为$(1+10)\times3=33$。
+
+\section{目标状态选择}
+
+目标状态$\mathbf{s}^{\mathrm{target}}$或标量目标$u_{\mathrm{target}}^{\mathrm{AVA}}$用于定义奖励函数，即判断当前状态是否朝着期望方向变化。系统保留原有PCA状态目标，并新增AVA标量目标。工程实现支持如下目标模式：
+\begin{itemize}
+    \item \texttt{post\_light\_mean}：取每个光照帧之后若干帧的有效状态均值；
+    \item \texttt{mean\_last}：取轨迹最后若干有效状态的均值；
+    \item \texttt{from\_index}：取指定时间索引处的状态；
+    \item \texttt{from\_file}：从外部\texttt{.npy}文件读取目标状态；
+    \item \texttt{ava}：以AVA神经元标准化活动的分位数作为标量目标。
+\end{itemize}
+
+\subsection{原有PCA目标状态}
+
+设光刺激事件的结束帧集合为$\mathcal{E}=\{e_i\}$。对每个事件结束帧，取相对偏移集合
+\begin{equation}
+    \Omega=\{\ell_{\min},\ell_{\min}+1,\ldots,\ell_{\max}\},
+\end{equation}
+其中偏移$\ell=0$表示最后一个光照帧，$\ell=1$表示光照结束后的第一帧。候选目标帧集合定义为
+\begin{equation}
+    \mathcal{I}_{\mathrm{post}}
+    =
+    \{\,e_i+\ell \mid e_i\in\mathcal{E},\ \ell\in\Omega,\ e_i+\ell<T,\ s_{e_i+\ell}\ \text{有效}\,\}.
+\end{equation}
+原有\texttt{post\_light\_mean}目标状态为
+\begin{equation}
+    \mathbf{s}^{\mathrm{target}}_{\mathrm{post}}
+    =
+    \frac{1}{|\mathcal{I}_{\mathrm{post}}|}
+    \sum_{t\in\mathcal{I}_{\mathrm{post}}}s_t.
+\end{equation}
+这一公式保留了早期WormRL以PCA堆叠状态为目标的定义。它表示历史数据中光照后常见的参考神经状态，不应被简单解释为必然的低钙状态或严格因果目标。其生物学含义需要结合具体神经元、信号通道、光照窗口和实验目的进行解释。
+
+\subsection{AVA标量目标}
+
+本文当前主线采用\texttt{target\_mode=ava}。该模式不再把目标定义为整个PCA堆叠向量，而是把训练段AVA标准化活动$u_t^{\mathrm{AVA}}$的高分位数作为标量目标：
+\begin{equation}
+    u_{\mathrm{target}}^{\mathrm{AVA}}
+    =
+    Q_q\left(\{u_t^{\mathrm{AVA}}\mid u_t^{\mathrm{AVA}}\ \text{有限}\}\right),
+\end{equation}
+其中$Q_q(\cdot)$表示$q$分位数，默认$q=0.95$。训练时该标量保存为\texttt{target\_state.npy}，同时保存\texttt{target\_neuron\_stats.json}记录\texttt{ava\_id}、训练均值、训练标准差、目标分位数和目标值。在线推理时，系统必须使用相同\texttt{ava\_id}和同一组训练统计量重建$u_t^{\mathrm{AVA}}$，否则训练奖励、在线状态和后续分析将不再处于同一坐标系。
+
+因此，AVA目标的严谨解释是：策略学习使未来AVA标准化活动更接近训练数据中预先定义的高活动参考水平。它不是直接证明刺激对行为产生了特定效应，也不是全脑状态目标的替代定义；它是一个可在线追踪、来源明确、便于逐事件分析的标量神经目标。
+
+\section{虚拟ZMQ数据流}
+
+为在没有真实显微镜实时数据流的情况下测试闭环系统，WormRL实现了从H5文件生成虚拟ZMQ消息的工具。每条消息包含如下字段：
+\begin{itemize}
+    \item \texttt{volume\_name}：当前体积或帧名称；
+    \item \texttt{frame\_index}：帧索引；
+    \item \texttt{frame\_time}：帧时间；
+    \item \texttt{neuron\_pred\_ids}：当前帧神经元ID数组；
+    \item \texttt{fluorescence}：形状为$N\times 3$的荧光矩阵，三个通道默认对应红色、绿色和比率信号。
+\end{itemize}
+
+虚拟ZMQ数据流有两个用途。第一，它可以将历史H5文件转化为与真实在线系统一致的消息格式，从而复现在线处理流程。第二，它可以在dummy模式中按约30 Hz频率发布消息，用于测试ZMQ订阅、在线状态构建和模型推理逻辑。
+
+\section{闭环推理与动作输出}
+
+在线推理时，系统将每帧ZMQ消息转换为状态$s_t$，再由训练好的策略输出动作。对于SAC集成模型，系统取各agent输出动作1概率的平均值：
+\begin{equation}
+    \bar{p}(a=1|s_t)
+    =
+    \frac{1}{N_{\mathrm{agents}}}
+    \sum_{i=1}^{N_{\mathrm{agents}}}p_i(a=1|s_t).
+\end{equation}
+若$\bar{p}(a=1|s_t)$超过阈值，则输出光刺激动作：
+\begin{equation}
+    a_t =
+    \mathbb{1}\left[\bar{p}(a=1|s_t)\geq \eta \right],
+\end{equation}
+默认阈值$\eta=0.5$。
+
+在AVA目标模式中，在线状态构建必须额外完成两步。第一，根据ZMQ消息中的\texttt{neuron\_pred\_ids}找到\texttt{ava\_id}对应的当前帧荧光值；第二，使用训练阶段保存的$\mu_{\mathrm{AVA}}$和$\sigma_{\mathrm{AVA}}$将其转化为$u_t^{\mathrm{AVA}}$，再与PCA特征一起堆叠为$s_t^{\mathrm{AVA}}$。每帧推理日志同时记录原始AVA值、AVA z-score、动作概率、最终动作和安全门控结果。若目标为AVA标量，通用PCA目标后分析不再适用，应使用AVA专用逐事件分析脚本计算标量距离和改进量。
+
+在真实部署模式中，动作1可以进一步触发LabJack输出光刺激指令。当前实现中，LabJack输出为可选功能，系统可在不连接硬件的情况下先完成离线回放和dummy模式测试。
