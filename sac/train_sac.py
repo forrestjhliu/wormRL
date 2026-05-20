@@ -513,10 +513,17 @@ def train_sac_from_arrays(
     write_config: bool = True,
 ):
     """Train the existing offline SAC pipeline from in-memory activity/action arrays."""
+    if cfg.target_mode == "post_light_mean":
+        raise ValueError(
+            "target_mode=post_light_mean has been removed from core SAC training. "
+            "Use target_mode=ava for new runs, or scripts/legacy_* for historical analyses."
+        )
     if cfg.target_mode == "ava":
         cfg.distance_mode = "target_neuron"
         if cfg.ava_id is None:
             raise ValueError("target_mode=ava requires --ava_id")
+    elif cfg.distance_mode == "target_neuron":
+        cfg.distance_mode = "euclidean"
     os.makedirs(cfg.out_dir, exist_ok=True)
     if write_config:
         with open(os.path.join(cfg.out_dir, "config.json"), "w", encoding="utf-8") as f:

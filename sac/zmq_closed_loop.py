@@ -201,8 +201,15 @@ def run_online_workflow(
     printed_ava_id = False
     ava_id = _coerce_ava_id(ava_id)
 
-    if controller == "sac" and target_mode == "ava" and ava_id is None:
-        raise ValueError("target_mode=ava requires ava_id; it is saved in summaries as ava_id.")
+    if target_mode == "post_light_mean":
+        raise ValueError(
+            "target_mode=post_light_mean has been removed from the core closed-loop path. "
+            "Use target_mode=ava for new runs, or legacy scripts for historical analyses."
+        )
+    if (controller == "sac" and target_mode == "ava" and ava_id is None) or (
+        controller == "naive" and ava_id is None
+    ):
+        raise ValueError("AVA closed-loop controllers require ava_id; it is saved in summaries as ava_id.")
 
     configured_ava_id = ava_id
     if controller == "sac" and configured_ava_id is not None:
@@ -536,7 +543,7 @@ def run_online_workflow(
 
     # ---- 6. 闭环实验后分析 ----
     if target_mode == "ava":
-        print("[online] Post-analysis skipped: target_mode=ava uses a scalar target.")
+        print("[online] Legacy vector-target post-analysis skipped: target_mode=ava uses scalar AVA distance.")
     else:
         _run_post_analysis(
             out_dir=out_dir,
@@ -617,6 +624,8 @@ def _make_naive_action_fn(
 ):
     policy_ava_id = int(policy["ava_id"])
     signed_error_threshold = float(policy["signed_error_threshold"])
+    target_value = float(policy["target_value"])
+    light_effect_direction = int(policy["light_effect_direction"])
     trace_mean = float(policy["trace_mean"])
     trace_std = float(policy["trace_std"])
     cooldown = 0
@@ -626,8 +635,9 @@ def _make_naive_action_fn(
         value = extract_online_neuron_value(msg, policy_ava_id, int(channel_index))
         raw_action = decide_action_for_value(
             value=value,
-            trace_mean=trace_mean,
             trace_std=trace_std,
+            target_value=target_value,
+            light_effect_direction=light_effect_direction,
             signed_error_threshold=signed_error_threshold,
         )
         if cooldown > 0:
@@ -636,13 +646,22 @@ def _make_naive_action_fn(
         elif raw_action == 1 and int(cooldown_steps) > 0:
             cooldown = int(cooldown_steps)
         value_z = None
+        standardized_correctable_error = None
         if np.isfinite(value) and trace_std > 0:
             value_z = (float(value) - trace_mean) / trace_std
+            standardized_correctable_error = (
+                light_effect_direction * (target_value - float(value)) / trace_std
+            )
         return int(raw_action), float(raw_action), {
             "coverage_ratio": float(np.isfinite(value)),
             "selected_value": float(value),
             "target_neuron_value": float(value),
             "target_neuron_z": None if value_z is None else float(value_z),
+            "standardized_correctable_error": (
+                None
+                if standardized_correctable_error is None
+                else float(standardized_correctable_error)
+            ),
         }
 
     return action_fn
@@ -1034,16 +1053,21 @@ def _subscribe_and_infer(
             action, block_reason = action_guard.filter(raw_action, frame_count)
             state_norm = None
             distance_to_target = None
+            distance_definition = None
             target_neuron_distance = None
             target_neuron_z = stats.get("target_neuron_z")
             if target is not None and target.shape[0] == 1 and target_neuron_z is not None:
                 target_neuron_distance = float(abs(float(target_neuron_z) - float(target[0])))
+                distance_to_target = target_neuron_distance
+                distance_definition = "target_neuron_abs_z_error"
             if state is not None:
                 state_arr = np.asarray(state, dtype=np.float32).reshape(-1)
                 if np.isfinite(state_arr).all():
                     state_norm = float(np.linalg.norm(state_arr))
                     if target is not None and target.shape[0] == state_arr.shape[0]:
+                        # Legacy full-vector target diagnostics only. AVA scalar targets use the branch above.
                         distance_to_target = float(np.linalg.norm(state_arr - target))
+                        distance_definition = "state_vector_euclidean_legacy"
 
             raw_actions.append(raw_action)
             actions.append(action)
@@ -1064,6 +1088,7 @@ def _subscribe_and_infer(
                     "state_ready": bool(state is not None),
                     "state_norm": state_norm,
                     "distance_to_target": distance_to_target,
+                    "distance_definition": distance_definition,
                     "target_neuron_value": (
                         None if stats.get("target_neuron_value") is None else float(stats.get("target_neuron_value"))
                     ),

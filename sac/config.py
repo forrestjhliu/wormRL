@@ -8,8 +8,8 @@ import numpy as np
 import torch
 
 
-DEFAULT_TARGET_MODE: str = "post_light_mean"
-TARGET_MODE_CHOICES = (DEFAULT_TARGET_MODE, "mean_last", "from_index", "from_file", "ava")
+DEFAULT_TARGET_MODE: str = "ava"
+TARGET_MODE_CHOICES = (DEFAULT_TARGET_MODE, "mean_last", "from_index", "from_file")
 DISTANCE_MODE_CHOICES = ("euclidean", "target_neuron")
 SIGNAL_SOURCE_CHOICES = ("green", "red", "ratio")
 DEFAULT_SIGNAL_SOURCE = "green"
@@ -19,11 +19,10 @@ DEFAULT_CHANNEL_INDEX: int = 1
 
 fps: float = 1.0
 
-# post_light_mean averages frames at offsets relative to each light event end.
-# 0 = the final light-on frame; 1 = the first frame after the light turns off.
+# Legacy post_light_mean parameters are kept only so old configs can be read.
+# New training and closed-loop analysis must use target_mode="ava".
 DEFAULT_TARGET_POST_LIGHT_FRAME_START: int = int(6 * fps)
 DEFAULT_TARGET_POST_LIGHT_FRAME_END: int = int(12 * fps)
-# Legacy alias: old code used 1..DEFAULT_TARGET_POST_LIGHT_FRAMES.
 DEFAULT_TARGET_POST_LIGHT_FRAMES: int = DEFAULT_TARGET_POST_LIGHT_FRAME_END
 
 DEFAULT_TARGET_ENTROPY: float = 0.4
@@ -89,7 +88,7 @@ class TrainConfig:
     target_file: Optional[str] = None
     ava_id: Optional[int] = None
     target_quantile: float = 0.95
-    distance_mode: str = "euclidean"
+    distance_mode: str = "target_neuron"
     target_post_light_frames: int = DEFAULT_TARGET_POST_LIGHT_FRAMES
     analysis_event_before_frames: int = int(3 * fps)
     analysis_event_after_frames: int = int(5 * fps)

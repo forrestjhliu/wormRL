@@ -406,6 +406,40 @@ def compare_stored_replay_stats(run_dir: Path, replay_stats: Dict[str, Any]) -> 
     return {"available": True, "diffs": diffs, "warnings": warnings}
 
 
+def resolve_replay_distance_kwargs(
+    run_dir: Path,
+    cfg: TrainConfig,
+    target: np.ndarray,
+    states: np.ndarray,
+) -> Dict[str, Any]:
+    target_flat = np.asarray(target, dtype=np.float32).reshape(-1)
+    if target_flat.shape[0] != 1:
+        return {"distance_mode": "euclidean", "distance_state_index": None}
+
+    stats_path = run_dir / "target_neuron_stats.json"
+    distance_state_index = None
+    if stats_path.exists():
+        with stats_path.open("r", encoding="utf-8") as reader:
+            stats = json.load(reader)
+        if stats.get("distance_state_index") is not None:
+            distance_state_index = int(stats["distance_state_index"])
+
+    if distance_state_index is None:
+        stack_frames = int(cfg.stack_frames)
+        if stack_frames < 1 or int(states.shape[1]) % stack_frames != 0:
+            raise ValueError(
+                "Scalar target FQE requires target_neuron_stats.json with distance_state_index, "
+                "or a state dimension divisible by stack_frames for AVA index inference."
+            )
+        frame_dim = int(states.shape[1]) // stack_frames
+        distance_state_index = int((stack_frames - 1) * frame_dim)
+
+    return {
+        "distance_mode": "target_neuron",
+        "distance_state_index": int(distance_state_index),
+    }
+
+
 def run_fqe(args: argparse.Namespace) -> Dict[str, Any]:
     run_dir = resolve_path(args.run_dir)
     cfg, raw_config = load_train_config(run_dir)
@@ -425,6 +459,7 @@ def run_fqe(args: argparse.Namespace) -> Dict[str, Any]:
         if "action_penalty_lambda" in raw_config
         else 0.0
     )
+    replay_distance_kwargs = resolve_replay_distance_kwargs(run_dir, cfg, target, states)
     replay, replay_stats = build_offline_replay(
         states,
         actions,
@@ -433,6 +468,7 @@ def run_fqe(args: argparse.Namespace) -> Dict[str, Any]:
         reward_clip=float(cfg.reward_clip),
         replay_size=max(int(cfg.replay_size), int(states.shape[0]) + 1),
         action_penalty_lambda=action_penalty_lambda,
+        **replay_distance_kwargs,
     )
     replay_comparison = compare_stored_replay_stats(run_dir, replay_stats)
     data = replay_arrays(replay)
@@ -491,6 +527,8 @@ def run_fqe(args: argparse.Namespace) -> Dict[str, Any]:
             "action_penalty_lambda_source": (
                 "config" if "action_penalty_lambda" in raw_config else "missing_in_config_assume_legacy_zero"
             ),
+            "distance_mode": str(replay_distance_kwargs["distance_mode"]),
+            "distance_state_index": replay_distance_kwargs["distance_state_index"],
         },
         "replay": {
             **replay_stats,

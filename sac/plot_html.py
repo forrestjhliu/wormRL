@@ -449,10 +449,8 @@ def save_pc_policy_distribution_html(
 
     target = np.asarray(target_state, dtype=np.float32).reshape(-1)
     target_current = np.zeros(3, dtype=np.float32)
-    if target.size:
-        current_slice = (
-            target[-int(pca_dim) :] if target.size >= int(pca_dim) else target
-        )
+    if target.size >= int(pca_dim):
+        current_slice = target[-int(pca_dim) :]
         target_current[: min(current_slice.size, 3)] = current_slice[:3]
     else:
         target_current[:] = np.nan

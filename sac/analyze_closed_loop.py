@@ -1,10 +1,13 @@
-"""Post-analysis for closed-loop optogenetics experiments.
+"""Legacy vector-target post-analysis for closed-loop optogenetics experiments.
 
 Generates an interactive HTML report + JSON summary from:
   - Training outputs (train_log.jsonl, PCA, target state)
   - Closed-loop experiment H5 data
 
 Called by sac.zmq_closed_loop after training+inference, or standalone.
+This module assumes a stacked PCA/vector target and reports Euclidean/L2
+distance. AVA scalar-target runs skip this module and should use the AVA
+distance definition |z_AVA - z_target|.
 
 Outputs:
   {output_dir}/closed_loop_analysis.html
@@ -388,7 +391,7 @@ def build_html(
                [{"type": "xy"}], [{"type": "xy"}], [{"type": "xy"}]],
         subplot_titles=[
             "PC Waterfall (raw closed-loop activity projected via training PCA)",
-            "L2 Distance to Target State",
+            "Legacy L2 Distance to Vector Target State",
             "Lag Sweep: Distance & Improvement after Light Onset",
             "Per-Event Improvement (before - after distance)",
             "RL Training: Pseudo Reward Lift",
@@ -427,13 +430,13 @@ def build_html(
         ticktext=[f"PC{i + 1}" for i in range(n_pc)],
     )
 
-    # ---- Panel 2: L2 Distance ----
+    # ---- Panel 2: legacy vector-target L2 distance ----
     xref2, yref2 = "x2", "y2"
     _add_light_rectangles(fig, intervals, 2, 1, xref2, yref2, rl_start_frame)
     _add_phase_vlines(fig, 2, 1, xref2, yref2, rl_start_frame)
     fig.add_trace(go.Scatter(
         x=times, y=dist, mode="lines",
-        line={"color": "#94a3b8", "width": 0.8}, name="L2 distance",
+        line={"color": "#94a3b8", "width": 0.8}, name="Legacy L2 distance",
         hovertemplate="frame=%{x:.0f}<br>distance=%{y:.4f}<extra></extra>",
     ), row=2, col=1)
     fig.add_trace(go.Scatter(
@@ -533,7 +536,7 @@ def build_html(
     fig.update_xaxes(title_text="Frame / time", row=1, col=1)
     fig.update_yaxes(title_text="PC score (offset)", row=1, col=1)
     fig.update_xaxes(title_text="Frame / time", row=2, col=1)
-    fig.update_yaxes(title_text="L2 distance", row=2, col=1)
+    fig.update_yaxes(title_text="Legacy L2 distance", row=2, col=1)
     fig.update_xaxes(title_text="Lag after light start (frames)", row=3, col=1)
     fig.update_yaxes(title_text="Mean distance", row=3, col=1)
     fig.update_xaxes(title_text="Event start frame", row=4, col=1)

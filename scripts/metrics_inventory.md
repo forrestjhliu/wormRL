@@ -42,7 +42,7 @@
 
 | # | 指标名 | 含义 | 计算方式 | 输出位置 |
 |---|--------|------|----------|----------|
-| C1 | Distance to Target | 到目标状态的 L2 距离 | `||state - target||_2` | HTML Panel 5, JSON |
+| C1 | Distance to Target | Legacy 20260430 PCA/vector target L2 distance, not the current AVA target distance | `||state - target||_2` | HTML Panel 5, JSON |
 | C2 | Distance Rolling Mean | 距离的滑动均值 | `rolling_mean(dist, window=25)` | HTML Panel 5 |
 | C3 | Mean Distance Pre-RL | 训练阶段平均距离 | `nanmean(dist[pre_mask])` | JSON |
 | C4 | Mean Distance RL | RL 阶段平均距离 | `nanmean(dist[rl_mask])` | JSON |

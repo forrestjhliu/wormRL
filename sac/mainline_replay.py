@@ -14,7 +14,7 @@ import numpy as np
 
 try:
     from .config import DEFAULT_TRAIN_CONFIG, RAW_SIGNAL_FIELD, SIGNAL_SOURCE_CHOICES
-    from .data_utils import project_states_with_pca
+    from .data_utils import project_states_with_pca, resolve_neuron_column
     from .h5_to_feature import (
         compute_binary_metrics,
         load_h5_frame_data,
@@ -29,7 +29,7 @@ try:
     from .train_sac import resolve_device, train_sac_from_arrays
 except ImportError:
     from config import DEFAULT_TRAIN_CONFIG, RAW_SIGNAL_FIELD, SIGNAL_SOURCE_CHOICES
-    from data_utils import project_states_with_pca
+    from data_utils import project_states_with_pca, resolve_neuron_column
     from h5_to_feature import (
         compute_binary_metrics,
         load_h5_frame_data,
@@ -162,6 +162,9 @@ def run_mainline_split(
     target_mode: str = DEFAULT_TRAIN_CONFIG.target_mode,
     target_index: Optional[int] = DEFAULT_TRAIN_CONFIG.target_index,
     target_file: Optional[str] = DEFAULT_TRAIN_CONFIG.target_file,
+    ava_id: Optional[int] = DEFAULT_TRAIN_CONFIG.ava_id,
+    target_quantile: float = DEFAULT_TRAIN_CONFIG.target_quantile,
+    distance_mode: str = DEFAULT_TRAIN_CONFIG.distance_mode,
     target_post_light_frames: int = DEFAULT_TRAIN_CONFIG.target_post_light_frames,
     action_threshold: float = 0.5,
 ) -> Dict[str, Any]:
@@ -204,6 +207,8 @@ def run_mainline_split(
     coverage = frame_data.coverage
     if features.shape[0] < 10:
         raise ValueError(f"Too few H5 frames: {features.shape[0]}")
+    if target_mode == "ava" and ava_id is None:
+        raise ValueError("target_mode=ava requires ava_id for mainline split validation.")
     print(
         f"[mainline] frames={features.shape[0]}, neurons={features.shape[1]}, "
         f"selected_source={frame_data.meta['selected_output_source']}, channel={channel_index}"
@@ -258,14 +263,49 @@ def run_mainline_split(
         target_mode=target_mode,
         target_index=target_index,
         target_file=target_file,
+        ava_id=ava_id,
+        target_quantile=target_quantile,
+        distance_mode=distance_mode,
         target_post_light_frames=target_post_light_frames,
         channel_index=int(channel_index),
     )
-    train_result = train_sac_from_arrays(features[:split_idx], light[:split_idx], train_cfg)
+    train_result = train_sac_from_arrays(features[:split_idx], light[:split_idx], train_cfg, neuron_ids=neuron_ids)
     ensemble = train_result["ensemble"]
     pca = train_result["pca"]
 
-    states = project_states_with_pca(features, pca, stack_frames=int(stack_frames))
+    extra_frame_feature = None
+    target_neuron_projection = None
+    if target_mode == "ava":
+        target_col = resolve_neuron_column(neuron_ids, int(ava_id))
+        stats_path = out_dir / "target_neuron_stats.json"
+        if stats_path.exists():
+            with stats_path.open("r", encoding="utf-8") as reader:
+                target_stats = json.load(reader)
+            target_mean = float(target_stats["target_neuron_mean"])
+            target_std = float(target_stats["target_neuron_std"])
+        else:
+            train_trace = features[:split_idx, target_col]
+            finite = train_trace[np.isfinite(train_trace)]
+            if finite.size == 0:
+                raise ValueError(f"AVA neuron id {ava_id} has no finite training values.")
+            target_mean = float(np.nanmean(finite))
+            target_std = float(np.nanstd(finite))
+            if not np.isfinite(target_std) or target_std <= 1e-8:
+                target_std = 1.0
+        extra_frame_feature = ((features[:, target_col] - target_mean) / target_std).astype(np.float32)
+        target_neuron_projection = {
+            "ava_id": int(ava_id),
+            "target_neuron_col": int(target_col),
+            "target_neuron_mean": float(target_mean),
+            "target_neuron_std": float(target_std),
+        }
+
+    states = project_states_with_pca(
+        features,
+        pca,
+        stack_frames=int(stack_frames),
+        extra_frame_feature=extra_frame_feature,
+    )
     pca_meta = {
         "pca_dim": int(getattr(pca, "n_components_", pca_dim)),
         "stack_frames": int(stack_frames),
@@ -348,6 +388,7 @@ def run_mainline_split(
         "median_message_coverage": float(np.median(coverage)) if coverage.size else 0.0,
         "h5_frame_data": frame_data.meta,
         "pca": pca_meta,
+        "target_neuron_projection": target_neuron_projection,
         "replay": train_result["dataset_stats"],
         "pseudo_reference": train_result["pseudo_reference"],
         "train": train_result["ensemble_summary"],

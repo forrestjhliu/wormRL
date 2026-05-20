@@ -1,8 +1,11 @@
 #!/usr/bin/env python
-"""Analyze WormRL H5 datasets and trained SAC actor light-on tendencies.
+"""Legacy analysis of WormRL H5 datasets and trained SAC actor light-on tendencies.
 
 Outputs are intentionally written under scripts/ so the analysis is easy to
 move together with the commands and figures that produced it.
+This script reconstructs an older PCA/vector-target reward and its
+``distance_to_target`` fields are Euclidean/L2 distances, not the current AVA
+scalar distance definition.
 """
 
 from __future__ import annotations
@@ -200,6 +203,7 @@ def compute_reward_window(
     target: np.ndarray,
     horizon: int = int(3 * fps),
 ) -> Dict[str, Any]:
+    """Legacy vector-target reward window using Euclidean/L2 distance."""
     states = np.asarray(states, dtype=np.float32)
     light = np.asarray(light, dtype=np.float32).reshape(-1)
     target = np.asarray(target, dtype=np.float32).reshape(-1)

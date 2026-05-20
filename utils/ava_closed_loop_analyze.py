@@ -39,15 +39,15 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 # w4 1397.0, 2009.0
 # w5 1270.0, 1770.0
 
-_EXPERIMENT_PATH = PROJECT_ROOT / r"outputs\closed_loop_data\post_analyze_full_20260519_21-59-46\data_loader_saved.h5"
-_MODEL_ARTIFACTS_DIR = PROJECT_ROOT / r"outputs\closed_loop_data\post_analyze_train_20260519_21-59-46"
-_ALLOW_LOCAL_TARGET_FALLBACK = True  # Match analyze_closed_loop.py behavior when no trained AVA scalar target exists.
-_AVA_ID = 3  # Set manually, e.g. 47. Must match the stable neuron ID used for target_mode=ava.
-_TRAIN_CUTOFF_TIME = 1209
-_RL_INFERENCE_START_TIME = 2516
-_RL_INFERENCE_END_TIME = 3329  # None means the final frame in the H5 file.
-_NAIVE_BASELINE_START_TIME = 3985
-_NAIVE_BASELINE_END_TIME = 4073
+_EXPERIMENT_PATH = PROJECT_ROOT / r"outputs\closed_loop_data\post_analyze_full_20260519_23-35-01\data_loader_saved.h5"
+_MODEL_ARTIFACTS_DIR = PROJECT_ROOT / r"outputs\closed_loop_data\post_analyze_train_20260519_23-35-01"
+_ALLOW_LOCAL_TARGET_FALLBACK = False  # Keep False: AVA analysis must not reinterpret post_light_mean artifacts.
+_AVA_ID = 1  # Set manually, e.g. 47. Must match the stable neuron ID used for target_mode=ava.
+_TRAIN_CUTOFF_TIME = 1322
+_RL_INFERENCE_START_TIME = 1550
+_RL_INFERENCE_END_TIME = 2013  # None means the final frame in the H5 file.
+_NAIVE_BASELINE_START_TIME = 1350
+_NAIVE_BASELINE_END_TIME = 1530
 
 # Analysis-specific constants (not in TrainConfig)
 _SIGNAL_FIELD = "smoothed_signals"
@@ -177,7 +177,11 @@ def resolve_model_artifact_dir(out_dir: Path) -> Path | None:
         artifact_dir = Path(_MODEL_ARTIFACTS_DIR)
         if not artifact_dir.is_absolute():
             artifact_dir = PROJECT_ROOT / artifact_dir
-        return artifact_dir if has_model_artifacts(artifact_dir) else None
+        if not has_model_artifacts(artifact_dir):
+            raise FileNotFoundError(
+                f"_MODEL_ARTIFACTS_DIR does not contain required SAC artifacts: {artifact_dir}"
+            )
+        return artifact_dir
 
     if has_model_artifacts(out_dir):
         return out_dir
@@ -189,10 +193,34 @@ def resolve_model_artifact_dir(out_dir: Path) -> Path | None:
     return sibling_candidates[0] if len(sibling_candidates) == 1 else None
 
 
+def load_artifact_config(artifact_dir: Path) -> dict[str, Any]:
+    config_path = artifact_dir / "config.json"
+    if not config_path.exists():
+        raise FileNotFoundError(f"Missing config.json in model artifact directory: {artifact_dir}")
+    with config_path.open("r", encoding="utf-8") as reader:
+        config = json.load(reader)
+    target_mode = str(config.get("target_mode", ""))
+    distance_mode = str(config.get("distance_mode", ""))
+    if target_mode != "ava" or distance_mode != "target_neuron":
+        raise ValueError(
+            "AVA analysis requires artifacts from target_mode=ava and "
+            f"distance_mode=target_neuron; got target_mode={target_mode!r}, "
+            f"distance_mode={distance_mode!r}. Use utils/analyze_closed_loop.py "
+            "or scripts/legacy/post_light_mean/ for historical post-light artifacts."
+        )
+    return config
+
+
 def load_model_artifacts(artifact_dir: Path) -> dict[str, Any]:
+    config = load_artifact_config(artifact_dir)
     components = np.load(artifact_dir / "pca_components.npy").astype(np.float32)
     mean = np.load(artifact_dir / "pca_mean.npy").astype(np.float32).reshape(-1)
     target = np.load(artifact_dir / "target_state.npy").astype(np.float32).reshape(-1)
+    if target.shape[0] != 1:
+        raise ValueError(
+            "AVA model artifacts must contain scalar target_state.npy; "
+            f"got shape={target.shape} in {artifact_dir}."
+        )
     neuron_ids = np.load(artifact_dir / "neuron_ids.npy").astype(np.int64).reshape(-1)
     variance_path = artifact_dir / "pca_explained_variance_ratio.npy"
     explained = (
@@ -202,6 +230,7 @@ def load_model_artifacts(artifact_dir: Path) -> dict[str, Any]:
     )
     return {
         "artifact_dir": artifact_dir,
+        "config": config,
         "pca": ArtifactPCA(components, mean, explained),
         "target": target,
         "neuron_ids": neuron_ids,
@@ -605,67 +634,6 @@ def build_stacked_states(z: np.ndarray, stack_frames: int) -> np.ndarray:
     for idx in range(stack_frames - 1, z.shape[0]):
         states[idx] = z[idx - stack_frames + 1 : idx + 1].reshape(-1)
     return states
-
-
-def choose_post_light_mean_target(
-    train_times: np.ndarray,
-    train_states: np.ndarray,
-    train_light: np.ndarray,
-) -> tuple[np.ndarray, dict[str, Any]]:
-    target_post_light_frames = int(3 * _train_cfg.fps)  # Current analysis version uses legacy 1..N; comment out when using data_utils target mode.
-    limit = min(train_states.shape[0], train_light.shape[0], train_times.shape[0])
-    states = train_states[:limit]
-    light = train_light[:limit]
-    valid_mask = np.isfinite(states).all(axis=1)
-
-    # Keep the legacy analysis target behavior for this version.
-    # This ignores config.py target_post_light_* and uses local offsets 1..N.
-    # TODO: replace this local target selection with sac.data_utils.select_target()
-    # so training and analysis share the same target_mode implementation.
-    light_idx = np.flatnonzero(light > 0.5)
-    if light_idx.size == 0:
-        raise ValueError("target_mode=post_light_mean found no light-on frames in training data.")
-
-    offsets = np.arange(1, target_post_light_frames + 1, dtype=np.int64)
-    target_indices = (light_idx[:, None] + offsets[None, :]).reshape(-1)
-    target_indices = np.unique(target_indices[(target_indices >= 0) & (target_indices < limit)])
-    target_indices = target_indices[valid_mask[target_indices]]
-    if target_indices.size == 0:
-        raise ValueError("target_mode=post_light_mean found no valid post-light states.")
-
-    metadata = {
-        "target_mode": _train_cfg.target_mode,
-        "target_description": (
-            "Mean of valid stacked training states "
-            f"1..{target_post_light_frames} frames after light-on frames."
-        ),
-        "target_post_light_frames": target_post_light_frames,
-        "target_indices": target_indices.astype(int).tolist(),
-        "target_frame_times": train_times[target_indices].astype(float).tolist(),
-        "target_sample_count": int(target_indices.shape[0]),
-        "target_stack_frame_time_span": [
-            float(train_times[max(0, int(target_indices[0]) - _train_cfg.stack_frames + 1)]),
-            float(train_times[int(target_indices[-1])]),
-        ],
-        "light_on_training_frames": int(light_idx.shape[0]),
-    }
-    return states[target_indices].mean(axis=0).astype(np.float32), metadata
-
-
-def distance_to_target(states: np.ndarray, target: np.ndarray) -> np.ndarray:
-    target = np.asarray(target, dtype=np.float32).reshape(1, -1)
-    finite = np.isfinite(states).all(axis=1)
-    dist = np.full(states.shape[0], np.nan, dtype=np.float32)
-    if _GPU_AVAILABLE and finite.any():
-        try:
-            states_gpu = cp.asarray(states[finite], dtype=cp.float32)
-            target_gpu = cp.asarray(target, dtype=cp.float32)
-            dist[finite] = cp.asnumpy(cp.linalg.norm(states_gpu - target_gpu, axis=1)).astype(np.float32)
-            return dist
-        except Exception:
-            pass
-    dist[finite] = np.linalg.norm(states[finite] - target, axis=1)
-    return dist
 
 
 def rolling_mean(values: np.ndarray, window: int) -> np.ndarray:
@@ -2317,6 +2285,7 @@ def build_report() -> dict[str, Any]:
 
     if use_model_artifacts and artifact_dir is not None:
         artifacts = load_model_artifacts(artifact_dir)
+        analysis_metadata["artifact_config"] = artifacts["config"]
         pca = artifacts["pca"]
         signal, align_metadata = align_signal_to_neuron_ids(
             signal,

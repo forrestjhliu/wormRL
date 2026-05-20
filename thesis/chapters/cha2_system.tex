@@ -104,15 +104,21 @@ WormRL面向线虫闭环光遗传学实验，目标是在神经活动实时输�
 
 \section{目标状态选择}
 
-目标状态$\mathbf{s}^{\mathrm{target}}$用于定义奖励函数，即判断当前状态是否朝着期望方向变化。系统支持四种目标状态模式：
-\begin{itemize}
-    \item \texttt{post\_light\_mean}：取每个光照帧之后若干帧的有效状态均值；
-    \item \texttt{mean\_last}：取轨迹最后若干有效状态的均值；
-    \item \texttt{from\_index}：取指定时间索引处的状态；
-    \item \texttt{from\_file}：从外部\texttt{.npy}文件读取目标状态。
-\end{itemize}
+目标定义决定了奖励函数中“靠近”的含义。早期版本曾使用\texttt{post\_light\_mean}，即取历史光照后的平均PCA状态作为目标；这一做法虽然便于验证工程流程，但目标本身依赖光照时长、频率和采集策略，因而不适合作为本文最终的闭环控制目标。当前主线采用\texttt{ava}目标模式，将控制目标定义为AVA神经元活动的标量水平。
 
-默认模式为\texttt{post\_light\_mean}，默认使用光照后3帧。这一目标表示历史数据中光照后常见的参考神经状态，不应被简单解释为必然的低钙状态。其生物学含义需要结合具体神经元、信号通道和实验目的进行解释。
+设训练阶段AVA原始荧光序列为$x_{\mathrm{AVA}}(t)$，其训练集均值和标准差分别为$\mu_{\mathrm{AVA}}$和$\sigma_{\mathrm{AVA}}$，则
+\begin{equation}
+    z_{\mathrm{AVA}}(t)
+    =
+    \frac{x_{\mathrm{AVA}}(t)-\mu_{\mathrm{AVA}}}{\sigma_{\mathrm{AVA}}+10^{-8}}.
+\end{equation}
+本文将目标值定义为训练阶段AVA标准化活动的分位数：
+\begin{equation}
+    z_{\mathrm{AVA}}^{\mathrm{target}}
+    =
+    Q_q\left(\{z_{\mathrm{AVA}}(t)\}_{t\in\mathcal{T}_{\mathrm{train}}}\right),
+\end{equation}
+其中$q$默认取$0.95$。该定义把目标从刺激条件下的群体平均状态改为单个可解释神经元的活动水平，使后续奖励和逐事件分析都围绕同一个AVA距离展开。旧的\texttt{post\_light\_mean}模式仅作为遗留数据分析脚本保留，不再用于新的训练和闭环分析。
 
 \section{虚拟ZMQ数据流}
 

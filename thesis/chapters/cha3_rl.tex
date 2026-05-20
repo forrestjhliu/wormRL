@@ -14,15 +14,17 @@
 
 \section{奖励函数}
 
-奖励函数基于状态到目标状态$\mathbf{s}^{\mathrm{target}}$的L2距离改进量：
+本文奖励函数基于AVA标量目标距离的改进量，而不是光照后平均PCA状态的欧氏距离。设AVA标准化活动为$z_{\mathrm{AVA}}(t)$，目标为$z_{\mathrm{AVA}}^{\mathrm{target}}$，定义当前状态到目标的距离为
 \begin{equation}
-    d(t)=\|s_t-\mathbf{s}^{\mathrm{target}}\|_2.
+    d_{\mathrm{AVA}}(t)
+    =
+    \left|z_{\mathrm{AVA}}(t)-z_{\mathrm{AVA}}^{\mathrm{target}}\right|.
 \end{equation}
 设奖励视野为$H$（默认$H=3$），定义单步原始奖励为
 \begin{equation}
-    r_t = d(t)-d(t+H).
+    r_t = d_{\mathrm{AVA}}(t)-d_{\mathrm{AVA}}(t+H).
 \end{equation}
-$r_t>0$表示经过$H$帧后状态向目标靠近，$r_t<0$表示远离。
+$r_t>0$表示经过$H$帧后AVA活动向目标靠近，$r_t<0$表示远离。早期\texttt{post\_light\_mean}模式下使用的PCA状态L2距离只用于遗留结果解释，不作为本文新的训练距离定义。
 
 \subsection{动作惩罚}
 
@@ -319,19 +321,19 @@ $L>0$说明策略倾向于在高奖励帧选择刺激。伪奖励衡量帧级选
 
 \subsection{逐事件距离改进量}
 
-考虑第$i$个光刺激事件（开始帧$s_i$，结束帧$e_i$），定义事件前$W_b=3$帧和事件后$W_a=5$帧的平均距离：
+考虑第$i$个光刺激事件（开始帧$s_i$，结束帧$e_i$），定义事件前$W_b=3$帧和事件后$W_a=5$帧的平均AVA目标距离：
 \begin{equation}
     d_{\mathrm{before}}^{(i)}
-    =\frac{1}{W_b}\sum_{k=1}^{W_b} d(s_i-k),
+    =\frac{1}{W_b}\sum_{k=1}^{W_b} d_{\mathrm{AVA}}(s_i-k),
     \qquad
     d_{\mathrm{after}}^{(i)}
-    =\frac{1}{W_a}\sum_{k=1}^{W_a} d(e_i+k).
+    =\frac{1}{W_a}\sum_{k=1}^{W_a} d_{\mathrm{AVA}}(e_i+k).
 \end{equation}
 窗口平均减少钙成像信号的逐帧随机波动。逐事件改进量为
 \begin{equation}
     \Delta_i = d_{\mathrm{before}}^{(i)} - d_{\mathrm{after}}^{(i)}.
 \end{equation}
-$\Delta_i>0$表示刺激后状态向目标靠近，$\Delta_i<0$表示远离。
+$\Delta_i>0$表示刺激后AVA活动向目标靠近，$\Delta_i<0$表示远离。
 
 \subsection{聚合指标与有效性门槛}
 

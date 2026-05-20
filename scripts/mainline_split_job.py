@@ -14,7 +14,14 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from sac.config import DEFAULT_TRAIN_CONFIG, RAW_SIGNAL_FIELD, SIGNAL_FIELD_CHOICES, SIGNAL_SOURCE_CHOICES, TARGET_MODE_CHOICES
+from sac.config import (
+    DEFAULT_TRAIN_CONFIG,
+    DISTANCE_MODE_CHOICES,
+    RAW_SIGNAL_FIELD,
+    SIGNAL_FIELD_CHOICES,
+    SIGNAL_SOURCE_CHOICES,
+    TARGET_MODE_CHOICES,
+)
 from sac.mainline_replay import run_mainline_split
 
 
@@ -62,6 +69,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--target_mode", default=cfg.target_mode, choices=TARGET_MODE_CHOICES)
     parser.add_argument("--target_index", type=int, default=cfg.target_index)
     parser.add_argument("--target_file", default=cfg.target_file)
+    parser.add_argument("--ava_id", type=int, default=cfg.ava_id)
+    parser.add_argument("--target_quantile", type=float, default=cfg.target_quantile)
+    parser.add_argument("--distance_mode", default=cfg.distance_mode, choices=DISTANCE_MODE_CHOICES)
     parser.add_argument("--denoise_enabled", action=argparse.BooleanOptionalAction, default=cfg.denoise_enabled)
     parser.add_argument("--denoise_median_kernel", type=int, default=cfg.denoise_median_kernel)
     parser.add_argument("--denoise_savgol_window", type=int, default=cfg.denoise_savgol_window)
@@ -108,6 +118,9 @@ def main() -> None:
         target_mode=args.target_mode,
         target_index=args.target_index,
         target_file=args.target_file,
+        ava_id=args.ava_id,
+        target_quantile=args.target_quantile,
+        distance_mode=args.distance_mode,
         action_threshold=args.action_threshold,
     )
 

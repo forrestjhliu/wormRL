@@ -21,9 +21,9 @@ from sklearn.decomposition import PCA
 
 DEFAULT_SOURCE = "green"
 DEFAULT_SIGNAL_FIELD = "all_raw_signals"
-H5_PATH: Path = Path(r"outputs\closed_loop_data\post_analyze_full_20260519_21-59-46\data_loader_saved.h5")  # Manually set data_loader_saved.h5 path, or pass --h5-path.
-AVA_ID: int = 3  # Manually set the stable AVA neuron ID, or pass --ava-id.
-OUTPUT_DIR: Path = Path("outputs/PCA/20260519_w4")  
+H5_PATH: Path = Path(r"data\closed_loop\full_data\20260518\20260518_18-54-05\data_loader_saved.h5")  # Manually set data_loader_saved.h5 path, or pass --h5-path.
+AVA_ID: int = 10  # Manually set the stable AVA neuron ID, or pass --ava-id.
+OUTPUT_DIR: Path = Path("outputs/PCA/20260518_w4")  
 
 
 def load_signal_matrix(

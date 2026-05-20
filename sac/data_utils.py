@@ -10,8 +10,6 @@ try:
     from .config import (
         DEFAULT_SIGNAL_SOURCE,
         DEFAULT_CHANNEL_INDEX,
-        DEFAULT_TARGET_POST_LIGHT_FRAME_START,
-        DEFAULT_TARGET_POST_LIGHT_FRAMES,
         SIGNAL_SOURCE_CHOICES,
         fps,
     )
@@ -20,8 +18,6 @@ except ImportError:
     from config import (
         DEFAULT_SIGNAL_SOURCE,
         DEFAULT_CHANNEL_INDEX,
-        DEFAULT_TARGET_POST_LIGHT_FRAME_START,
-        DEFAULT_TARGET_POST_LIGHT_FRAMES,
         SIGNAL_SOURCE_CHOICES,
         fps,
     )
@@ -289,46 +285,13 @@ def project_states_with_pca(
     return states
 
 
-def resolve_post_light_frame_offsets(
-    post_light_frames: int = DEFAULT_TARGET_POST_LIGHT_FRAMES,
-    post_light_frame_start: int = DEFAULT_TARGET_POST_LIGHT_FRAME_START,
-) -> Tuple[int, int, np.ndarray]:
-    """Resolve the inclusive post-light frame offset range.
-
-    Offsets are relative to each light event end: 0 is the final light-on frame,
-    1 is the first frame after the light turns off, and so on.
-    """
-    start = int(post_light_frame_start)
-    end = int(post_light_frames)
-    if start < 0:
-        raise ValueError(f"post_light_frame_start must be >= 0, got {start}")
-    if end < start:
-        raise ValueError(
-            "post_light_frame_end must be >= post_light_frame_start, "
-            f"got start={start}, end={end}"
-        )
-    offsets = np.arange(start, end + 1, dtype=np.int64)
-    return start, end, offsets
-
-
-def light_event_end_indices(e_t: np.ndarray) -> np.ndarray:
-    """Return the final frame index of each contiguous light-on event."""
-    light_on = np.asarray(e_t, dtype=np.float32).reshape(-1) > 0.5
-    if light_on.shape[0] == 0:
-        return np.asarray([], dtype=np.int64)
-
-    padded = np.concatenate([[False], light_on, [False]])
-    ends = np.flatnonzero(padded[:-1] & ~padded[1:]) - 1
-    return ends.astype(np.int64)
-
-
 def select_target(
     states_t20: np.ndarray,
     mode: str,
     index: Optional[int],
     file_path: Optional[str],
     e_t: Optional[np.ndarray] = None,
-    post_light_frames: int = DEFAULT_TARGET_POST_LIGHT_FRAMES,
+    post_light_frames: int = 0,
     target_neuron_z: Optional[np.ndarray] = None,
     target_quantile: float = 0.95,
 ) -> np.ndarray:
@@ -340,27 +303,12 @@ def select_target(
         raise ValueError("没有可用 state（可能数据太短或堆叠参数不合理）")
 
     if mode == "post_light_mean":
-        if e_t is None:
-            raise ValueError("mode=post_light_mean requires e_t light labels")
-        e = np.asarray(e_t, dtype=np.float32).reshape(-1)
-        t = min(int(e.shape[0]), int(states.shape[0]))
-        if t <= 0:
-            raise ValueError("empty states/e_t for mode=post_light_mean")
-        states = states[:t]
-        valid_mask = valid_mask[:t]
-        e = e[:t]
-
-        _start, _end, offsets = resolve_post_light_frame_offsets(post_light_frames=post_light_frames)
-        light_idx = light_event_end_indices(e)
-        if light_idx.shape[0] == 0:
-            raise ValueError("mode=post_light_mean found no light-on frames in e_t")
-
-        candidate_idx = (light_idx[:, None].astype(np.int64) + offsets[None, :]).reshape(-1)
-        candidate_idx = np.unique(candidate_idx[(candidate_idx >= 0) & (candidate_idx < t)])
-        candidate_idx = candidate_idx[valid_mask[candidate_idx]]
-        if candidate_idx.shape[0] == 0:
-            raise ValueError("mode=post_light_mean found no valid post-light states")
-        return states[candidate_idx].mean(axis=0).astype(np.float32)
+        raise ValueError(
+            "target_mode=post_light_mean has been removed from core training. "
+            "Use target_mode=ava for new runs, or "
+            "scripts/legacy/post_light_mean/legacy_post_light_mean_target.py "
+            "to inspect historical post-light targets."
+        )
 
     if mode == "mean_last":
         k = min(5, valid.shape[0])
@@ -453,6 +401,12 @@ def compute_reward_signal(
             return np.abs(x[:, idx] - target_scalar)
 
     elif distance_mode == "euclidean":
+        if target.shape[0] == 1:
+            raise ValueError(
+                "Scalar targets must use distance_mode=target_neuron with an explicit "
+                "distance_state_index. Do not evaluate AVA targets with Euclidean/L2 distance."
+            )
+        # Legacy full-vector target path. New AVA runs use target_neuron distance.
         dist = lambda x: np.linalg.norm(x - target, axis=-1)
     else:
         raise ValueError(f"unknown distance_mode: {distance_mode}")

@@ -1,10 +1,12 @@
-"""Generate an interactive target-state and policy-effect report for 2026-04-30.
+"""Generate a legacy interactive target-state and policy-effect report for 2026-04-30.
 
 The report reconstructs the online DQN feature space from the 971-frame
 training H5, uses the training-time mean_last target, then projects the full
 closed-loop experiment into the same PCA/stacked-state space. The primary
 panel shows raw closed-loop activity projected onto PC1-PC6. Frame 1163
 is treated as the start of the trained-policy test/deployment phase.
+Distances in this report are legacy PCA/vector L2 distances, not the current
+AVA scalar target distance used by the SAC/AVA closed-loop path.
 
 Outputs:
   outputs/post_analyze_20260430/target_policy_effect_interactive.html
@@ -1035,11 +1037,11 @@ def build_html_report() -> dict:
         col=1,
     )
     fig.update_xaxes(title_text="Lag after light start (frames)", row=3, col=1)
-    fig.update_yaxes(title_text="Mean L2 distance", row=3, col=1)
+    fig.update_yaxes(title_text="Legacy mean L2 distance", row=3, col=1)
     fig.update_xaxes(title_text="Lag after light start (frames)", row=4, col=1)
     fig.update_yaxes(title_text="Mean baseline - lag distance", row=4, col=1)
     fig.update_xaxes(title_text="Frame / time", row=5, col=1)
-    fig.update_yaxes(title_text="L2 distance", row=5, col=1)
+    fig.update_yaxes(title_text="Legacy L2 distance", row=5, col=1)
     fig.update_xaxes(title_text="Event start frame", row=6, col=1)
     fig.update_yaxes(title_text="Before - after distance", row=6, col=1)
     fig.update_xaxes(title_text="Distance before event", row=7, col=1)

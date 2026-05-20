@@ -36,6 +36,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from sac.config import (  # noqa: E402
     DEFAULT_TRAIN_CONFIG,
+    DISTANCE_MODE_CHOICES,
     RAW_SIGNAL_FIELD,
     SIGNAL_FIELD_CHOICES,
     SIGNAL_SOURCE_CHOICES,
@@ -417,6 +418,10 @@ def build_train_command(job: AblationJob, args: argparse.Namespace) -> List[str]
         cmd.extend(["--target_index", str(args.target_index)])
     if args.target_file:
         cmd.extend(["--target_file", str(resolve_project_path(args.target_file))])
+    if args.ava_id is not None:
+        cmd.extend(["--ava_id", str(args.ava_id)])
+    cmd.extend(["--target_quantile", str(args.target_quantile)])
+    cmd.extend(["--distance_mode", str(args.distance_mode)])
     cmd.extend(split_extra_args(args.train_extra_args))
     return cmd
 
@@ -824,6 +829,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--target-mode", default=defaults.target_mode, choices=TARGET_MODE_CHOICES)
     parser.add_argument("--target-index", type=int, default=defaults.target_index)
     parser.add_argument("--target-file", type=Path, default=defaults.target_file)
+    parser.add_argument("--ava-id", type=int, default=defaults.ava_id)
+    parser.add_argument("--target-quantile", type=float, default=defaults.target_quantile)
+    parser.add_argument("--distance-mode", default=defaults.distance_mode, choices=DISTANCE_MODE_CHOICES)
     parser.add_argument("--denoise-enabled", action=argparse.BooleanOptionalAction, default=defaults.denoise_enabled)
     parser.add_argument("--denoise-median-kernel", type=int, default=defaults.denoise_median_kernel)
     parser.add_argument("--denoise-savgol-window", type=int, default=defaults.denoise_savgol_window)
