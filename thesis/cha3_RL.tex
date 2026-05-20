@@ -1,0 +1,377 @@
+% !TeX root = ../main.tex
+
+\chapter{强化学习算法}
+
+\section{闭环光刺激的MDP建模}
+
+本文将线虫闭环光遗传学控制建模为马尔可夫决策过程（Markov Decision Process, MDP）\cite{sutton2018reinforcement}：
+\begin{equation}
+    \mathcal{M}=\langle \mathcal{S},\mathcal{A},P,R,\gamma,\rho_0\rangle.
+\end{equation}
+状态$s_t\in\mathcal{S}$由PCA降维后的连续多帧神经活动拼接得到（详见第2章）；动作$a_t\in\mathcal{A}$为二值光刺激决策，$\mathcal{A}=\{0,1\}$；奖励$R$衡量状态向目标状态靠近的程度；$\gamma\in[0,1)$为折扣因子。
+
+钙成像只能观测部分神经状态，帧堆叠从有限观测中保留短期动态信息，但不足以严格满足Markov性。因此本文中的MDP建模是对真实生物动力系统的近似。
+
+\section{奖励函数}
+
+奖励函数基于状态到目标状态$\mathbf{s}^{\mathrm{target}}$的L2距离改进量：
+\begin{equation}
+    d(t)=\|s_t-\mathbf{s}^{\mathrm{target}}\|_2.
+\end{equation}
+设奖励视野为$H$（默认$H=3$），定义单步原始奖励为
+\begin{equation}
+    r_t = d(t)-d(t+H).
+\end{equation}
+$r_t>0$表示经过$H$帧后状态向目标靠近，$r_t<0$表示远离。
+
+\subsection{动作惩罚}
+
+为避免不必要的高频刺激，对动作$a_t=1$的帧施加惩罚：
+\begin{equation}
+    r_t = r_t - \lambda \cdot a_t, \quad \lambda \ge 0.
+\end{equation}
+默认$\lambda=4$；消融实验中在$\{0,2,4,8\}$范围内搜索。惩罚在动作门控之后施加——仅当$a_t=1$时生效。
+
+\subsection{奖励标准化}
+
+离线训练前对奖励序列进行z-score标准化以稳定梯度：
+\begin{equation}
+    \hat{r}_t = \frac{r_t - \mu_r}{\sigma_r + 10^{-8}},
+\end{equation}
+其中$\mu_r$和$\sigma_r$为训练集上$r_t$的均值和标准差。标准化后裁剪至$[-5, 5]$，防止极端值主导梯度更新。
+
+\section{离线离散SAC集成}
+
+\subsection{最大熵目标}
+
+Soft Actor-Critic（SAC）\cite{haarnoja2018soft}在最大化回报的同时鼓励策略保持随机性。策略熵定义为$\mathcal{H}(\pi(\cdot|s)) = -\sum_a \pi(a|s)\log\pi(a|s)$。最大熵目标为
+\begin{equation}
+    J(\pi)
+    =
+    \mathbb{E}_{\tau \sim \pi}
+    \left[
+        \sum_{t=0}^{\infty} \gamma^{t}
+        \Bigl(
+            r_t + \alpha \mathcal{H}\bigl(\pi(\cdot|s_t)\bigr)
+        \Bigr)
+    \right],
+\end{equation}
+其中$\alpha > 0$为温度参数，控制探索与利用的权衡。相应软状态价值函数与软动作价值函数为
+\begin{align}
+    V^{\pi}(s)
+    &=
+    \mathbb{E}_{\tau \sim \pi}
+    \left[
+        \sum_{t=0}^{\infty} \gamma^{t}
+        \Bigl(
+            r_t + \alpha \mathcal{H}\bigl(\pi(\cdot|s_t)\bigr)
+        \Bigr)
+        \;\Big|\; s_0 = s
+    \right],
+    \\[6pt]
+    Q^{\pi}(s,a)
+    &=
+    \mathbb{E}_{\tau \sim \pi}
+    \left[
+        \sum_{t=0}^{\infty} \gamma^{t} r_t
+        + \alpha \sum_{t=1}^{\infty} \gamma^{t} \mathcal{H}\bigl(\pi(\cdot|s_t)\bigr)
+        \;\Big|\; s_0 = s, a_0 = a
+    \right].
+\end{align}
+
+本文动作空间为$\mathcal{A}=\{0,1\}$，策略网络输出离散分布\cite{christodoulou2019soft}：
+\begin{equation}
+    \pi_\phi(\cdot|s)=\operatorname{Softmax}(f_\phi(s)).
+\end{equation}
+
+\subsection{Critic更新}
+
+使用双Q网络$Q_{\theta_1}$和$Q_{\theta_2}$及对应的目标网络$Q_{\theta_1^-}$和$Q_{\theta_2^-}$抑制过估计\cite{fujimoto2018addressing}。目标软状态价值为
+\begin{equation}
+    V(s')
+    =
+    \sum_{a'}\pi_\phi(a'|s')
+    \Bigl[
+        \min_{i=1,2}Q_{\theta_i^-}(s',a')
+        -
+        \alpha\log\pi_\phi(a'|s')
+    \Bigr].
+\end{equation}
+给定经验池$\mathcal{D}$，Critic损失为
+\begin{equation}
+    \mathcal{L}_Q(\theta_i)
+    =
+    \mathbb{E}_{(s,a,r,s',d)\sim\mathcal{D}}
+    \Bigl[
+        \bigl(
+            Q_{\theta_i}(s,a)
+            -
+            (r+\gamma(1-d)V(s'))
+        \bigr)^2
+    \Bigr],
+\end{equation}
+其中$d\in\{0,1\}$为终止标志。
+
+\subsection{Actor更新}
+
+Actor损失最小化期望Q值与熵奖励之和的相反数：
+\begin{equation}
+    \mathcal{L}_{\pi}(\phi)
+    =
+    \mathbb{E}_{s\sim\mathcal{D}}
+    \Bigl[
+        \sum_a\pi_\phi(a|s)
+        \bigl(
+            \alpha\log\pi_\phi(a|s)
+            -
+            \min_{i=1,2}Q_{\theta_i}(s,a)
+        \bigr)
+    \Bigr].
+\end{equation}
+
+\subsection{温度参数自动调节}
+
+温度$\alpha$通过最小化以下损失自动调节，使策略熵接近目标熵$\bar{\mathcal{H}}$（默认$0.4$）：
+\begin{equation}
+    \mathcal{L}_\alpha
+    =
+    \mathbb{E}_{s\sim\mathcal{D}}
+    \Bigl[
+        \alpha
+        \bigl(
+            \mathcal{H}(\pi_\phi(\cdot|s))
+            -
+            \bar{\mathcal{H}}
+        \bigr)
+    \Bigr].
+\end{equation}
+当实际熵高于$\bar{\mathcal{H}}$时梯度下降降低$\alpha$，抑制熵奖励权重；当实际熵低于$\bar{\mathcal{H}}$时$\alpha$上升，鼓励探索。
+
+\subsection{向量化集成训练}
+
+为降低单agent的策略方差，训练$N_{\mathrm{agents}}$个独立SAC agent构成集成（默认$N_{\mathrm{agents}}=2$，消融中测试至多10）。推理时取所有agent动作概率的均值。
+
+为减少计算开销，\texttt{VectorizedSACEnsemble}将$N_{\mathrm{agents}}$个MLP的权重堆叠为
+\begin{equation}
+    \mathbf{W}\in\mathbb{R}^{N_{\mathrm{agents}}\times D_{\mathrm{out}}\times D_{\mathrm{in}}},
+\end{equation}
+通过批量矩阵乘法一次完成所有agent的前向传播。每个agent从同一经验池独立采样mini-batch，训练指标和早停状态分别记录。
+
+\subsection{早停与收敛指标}
+
+系统使用三类指标判断训练稳定程度。
+
+\textbf{Critic相对改进}：
+\begin{equation}
+    \Delta_{\mathrm{critic}}
+    =
+    \frac{
+        \max(\bar{L}_Q^{\mathrm{prev}}-\bar{L}_Q^{\mathrm{curr}},0)
+    }
+    {|\bar{L}_Q^{\mathrm{prev}}|+10^{-8}}.
+\end{equation}
+
+\textbf{Critic变异系数}：
+\begin{equation}
+    CV_{\mathrm{critic}}
+    =
+    \frac{\sigma(L_Q^{\mathrm{recent}})}
+    {|\bar{L}_Q^{\mathrm{recent}}|+10^{-8}}.
+\end{equation}
+
+\textbf{熵间隙移动平均}：
+\begin{equation}
+    \bar{\Delta}_{\mathcal{H}}
+    =
+    \frac{1}{W}
+    \sum_{i\in\mathrm{window}}
+    |\mathcal{H}(\pi_{\phi,i})-\bar{\mathcal{H}}|.
+\end{equation}
+
+当三个指标各自在耐心窗口（默认2步）内持续低于对应阈值时触发早停。注意收敛得分衡量训练稳定性，不直接反映策略性能——模型选择仍需结合第\ref{sec:offline-metrics}节的离线性能指标。
+
+\section{在线Dueling Double DQN}
+
+在线模块需要从实时ZMQ数据流中持续学习，对推理延迟和更新稳定性有更高要求。因此选用DQN系列方法代替SAC。
+
+\subsection{Dueling网络结构}
+
+Dueling DQN\cite{wang2016dueling}将Q函数分解为状态价值$V(s)$和动作优势$A(s,a)$：
+\begin{equation}
+    Q(s,a)
+    =
+    V(s)
+    +
+    \left(
+        A(s,a)
+        -
+        \frac{1}{|\mathcal{A}|}\sum_{a'}A(s,a')
+    \right).
+\end{equation}
+优势函数均值归零的约束使$V(s)$逼近真实状态价值。共享特征编码器为2层MLP（隐层维度128），$V(s)$和$A(s,a)$各接一层全连接头。
+
+\subsection{Double DQN目标}
+
+采用Double DQN\cite{vanhasselt2016deep}解耦动作选择与价值评估，抑制过估计：
+\begin{equation}
+    y_t
+    =
+    r_t
+    +
+    \gamma(1-d_t)
+    Q_{\theta^-}
+    \bigl(
+        s_{t+1},
+        \arg\max_a Q_\theta(s_{t+1},a)
+    \bigr).
+\end{equation}
+目标网络通过软更新同步：$\theta^- \leftarrow \tau\theta + (1-\tau)\theta^-$，默认$\tau=0.005$。
+
+\subsection{优先经验回放}
+
+在线训练使用优先经验回放（Prioritized Experience Replay, PER）\cite{schaul2016prioritized}。样本$i$的采样概率为
+\begin{equation}
+    P(i)
+    =
+    \frac{p_i^\alpha}{\sum_k p_k^\alpha},
+    \quad
+    p_i=|\delta_i|+10^{-8},
+\end{equation}
+其中$\delta_i$为TD误差，$\alpha$控制优先级强度。重要性采样权重修正采样偏差：
+\begin{equation}
+    w_i
+    =
+    \frac{(N \cdot P(i))^{-\beta}}
+    {\max_j w_j},
+\end{equation}
+$\beta$从初始值线性退火至1。
+
+\subsection{探索策略}
+
+使用$\varepsilon$-贪心策略：
+\begin{equation}
+    a_t =
+    \begin{cases}
+        \text{随机动作}, & \text{以概率 }\varepsilon, \\
+        \arg\max_a Q_\theta(s_t,a), & \text{以概率 }1-\varepsilon.
+    \end{cases}
+\end{equation}
+默认$\varepsilon$从$0.5$指数衰减至$0.05$。消融实验表明$\varepsilon_{\mathrm{start}}=0.5$显著优于更低的初始探索率。
+
+\section{Naive基线策略}
+
+作为可解释对照，系统实现了基于规则的Naive策略。该策略分为三步：
+
+\begin{enumerate}
+    \item 计算每个神经元在光照期与非光照期的平均活动差异，选择光响应最强的神经元；
+    \item 估计光照方向（使该神经元活动增强或减弱）；
+    \item 若光照方向有助于将神经元活动推向目标，输出$a_t=1$，否则输出$a_t=0$。
+\end{enumerate}
+
+Naive策略支持死区和冷却时间参数，防止过于频繁的刺激。其与RL策略在第\ref{sec:offline-metrics}节描述的伪奖励框架下进行比较——若RL策略的伪奖励无法稳定超过Naive基线，则说明当前状态表示或奖励函数需要改进。
+
+\section{离线性能指标}
+\label{sec:offline-metrics}
+
+真实线虫实验成本高，无法频繁部署未验证策略。以下指标在固定历史轨迹上评估策略，用于训练过程中的模型筛选和检查点选择。
+
+\subsection{伪奖励}
+
+给定$T$帧历史轨迹，设策略输出动作1的概率为$p_1(t)$。定义中心化奖励$\tilde{r}_t = r_t - \bar{r}$（$\bar{r}$为轨迹上$r_t$的均值），则
+
+软提升（Soft Lift）按概率加权：
+\begin{equation}
+    L_{\mathrm{soft}}
+    =
+    \frac{1}{T}\sum_t \tilde{r}_t \cdot p_1(t).
+\end{equation}
+
+硬决策$h_t = \mathbf{1}[p_1(t) > 0.5]$下的硬提升（Hard Lift）：
+\begin{equation}
+    L_{\mathrm{hard}}
+    =
+    \frac{1}{T}\sum_t \tilde{r}_t \cdot h_t.
+\end{equation}
+
+$L>0$说明策略倾向于在高奖励帧选择刺激。伪奖励衡量帧级选择能力，但不是反事实评估——历史轨迹不包含新策略执行后系统状态会如何演化的信息。因此伪奖励适用于模型筛选，不能替代真实闭环验证。
+
+\subsection{累积折扣回报与平均回报}
+
+在RL控制阶段（帧$t_0$至$T-1$）上定义累积折扣回报：
+\begin{equation}
+    G = \sum_{t=t_0}^{T-1} \gamma^{(t-t_0)} \cdot r_t^{\mathrm{gated}},
+    \qquad
+    r_t^{\mathrm{gated}} =
+    \begin{cases}
+        r_t, & a_t = 1,\\
+        0,   & a_t = 0.
+    \end{cases}
+\end{equation}
+动作门控排除未施加刺激的帧，使$G$反映策略主动刺激获得的累积效果。平均每帧回报为
+\begin{equation}
+    \bar{r}_{\mathrm{avg}} = \frac{G}{N_{\mathrm{RL}}},
+\end{equation}
+其中$N_{\mathrm{RL}}$为RL控制阶段总帧数。$\bar{r}_{\mathrm{avg}}$提供帧数归一化，便于比较不同长度的实验。
+
+\section{模型性能测试指标}
+
+上述离线指标用于训练中的模型筛选。部署到闭环系统后，需用以下逐事件因果指标评估实际生物效应。
+
+\subsection{逐事件距离改进量}
+
+考虑第$i$个光刺激事件（开始帧$s_i$，结束帧$e_i$），定义事件前$W_b=3$帧和事件后$W_a=5$帧的平均距离：
+\begin{equation}
+    d_{\mathrm{before}}^{(i)}
+    =\frac{1}{W_b}\sum_{k=1}^{W_b} d(s_i-k),
+    \qquad
+    d_{\mathrm{after}}^{(i)}
+    =\frac{1}{W_a}\sum_{k=1}^{W_a} d(e_i+k).
+\end{equation}
+窗口平均减少钙成像信号的逐帧随机波动。逐事件改进量为
+\begin{equation}
+    \Delta_i = d_{\mathrm{before}}^{(i)} - d_{\mathrm{after}}^{(i)}.
+\end{equation}
+$\Delta_i>0$表示刺激后状态向目标靠近，$\Delta_i<0$表示远离。
+
+\subsection{聚合指标与有效性门槛}
+
+对RL阶段的$N_{\mathrm{RL}}$个光刺激事件：
+
+\textbf{RL逐事件平均改进量}：
+\begin{equation}
+    \bar{\Delta}_{\mathrm{RL}}
+    =\frac{1}{N_{\mathrm{RL}}}\sum_{i=1}^{N_{\mathrm{RL}}}\Delta_i.
+\end{equation}
+
+\textbf{RL有益事件比例}：
+\begin{equation}
+    R_{\mathrm{RL}}^{+}
+    =\frac{1}{N_{\mathrm{RL}}}\sum_{i=1}^{N_{\mathrm{RL}}}
+    \mathbf{1}\!\left[\Delta_i>0\right].
+\end{equation}
+
+无效基线假设：若刺激与神经状态无关，$d_{\mathrm{before}}$和$d_{\mathrm{after}}$的差异仅由噪声驱动，则$\mathbb{E}[\Delta_i]\approx 0$，$R^{+}\approx 50\%$。始终开、始终关和随机刺激策略均满足此无效基线。因此定义有效性门槛为
+\begin{equation}
+    \bar{\Delta}_{\mathrm{RL}} > 0 \quad \text{且} \quad R_{\mathrm{RL}}^{+} > 0.5.
+\end{equation}
+
+\section{Fitted Q Evaluation}
+\label{sec:fqe}
+
+伪奖励（第\ref{sec:offline-metrics}节）直接利用历史奖励信号加权，不是严格的离线策略评估（Off-Policy Evaluation, OPE）。Fitted Q Evaluation（FQE）\cite{le2019batch}通过训练独立的评估Q函数，提供更严格的策略价值估计。
+
+给定离线数据集$\mathcal{D}=\{(s_i,a_i,r_i,s'_i,d_i)\}_{i=1}^{N}$和固定策略$\pi$，FQE迭代进行Bellman备份：
+\begin{equation}
+    Q_{k+1} \leftarrow \arg\min_{Q} \mathbb{E}_{(s,a,r,s')\sim\mathcal{D}}\left[\left(Q(s,a)-y_k\right)^2\right],
+\end{equation}
+\begin{equation}
+    y_k = r + \gamma \cdot \mathbb{E}_{a'\sim\pi(\cdot|s')}\left[Q_k(s',a')\right].
+\end{equation}
+
+FQE使用$\mathbb{E}_{a'\sim\pi}[Q(s',a')]$（策略期望值）构成目标，不包含SAC的熵项——因为熵是训练正则化手段，不应计入策略纯控制性能的评估。为量化估计不确定性，训练$M=3$个独立FQE估计器（不同随机种子），最终策略价值取均值：
+\begin{equation}
+    \hat{V}^{\pi} = \frac{1}{M}\sum_{m=1}^{M} V_m^{\pi},
+    \qquad
+    \sigma_V = \operatorname{std}\bigl(\{V_1^{\pi},V_2^{\pi},\ldots,V_M^{\pi}\}\bigr).
+\end{equation}
+
