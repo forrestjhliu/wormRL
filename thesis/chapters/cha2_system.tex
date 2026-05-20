@@ -6,38 +6,6 @@ WormRL面向线虫闭环光遗传学实验，目标是在神经活动实时输�
 
 数据读取层负责从历史实验文件中解析神经活动、神经元ID、时间戳和光刺激区间。状态构建层负责完成信号降噪、缺失值处理、PCA降维和帧堆叠。强化学习训练层包括离线SAC集成训练和在线DQN训练。闭环推理层则通过ZMQ接收实时帧数据，完成在线特征投影，并输出是否施加光刺激的动作。
 
-\section{生物技术基础}
-
-\subsection{钙成像技术}
-
-钙成像（Calcium Imaging）是监测神经元活动的重要光学技术\cite{grienberger2012imaging}。其原理基于神经元活动与胞内钙离子浓度（$[\mathrm{Ca}^{2+}]$）变化之间的关系：当神经元活动增强时，胞内钙离子浓度通常会随之升高。通过引入基因编码的钙指示剂（Genetically Encoded Calcium Indicator, GECI），如GCaMP系列蛋白\cite{chen2013ultrasensitive}，可以将钙离子浓度变化转化为荧光强度变化。GCaMP蛋白由绿色荧光蛋白（GFP）的变体、钙调蛋白（Calmodulin）和钙调蛋白结合肽（M13）组成。我们使用GCaMP8f荧光蛋白\cite{zhang2023fast}。当$[\mathrm{Ca}^{2+}]$升高时，钙离子与钙调蛋白结合，引起蛋白质构象变化，使荧光强度增强。
-
-在实际实验中，通常使用双通道或多通道荧光记录：
-\begin{itemize}
-    \item \textbf{绿色通道（Green）}：GCaMP荧光信号，依赖钙离子浓度，反映神经活动强度；
-    \item \textbf{红色通道（Red）}：共表达的红色荧光蛋白，我们使用CyOFP\cite{chu2016non}，作为相对稳定的内参信号；
-    \item \textbf{比率通道（Ratio）}：绿色通道与红色通道的比值，可部分消除运动伪影、光漂白和表达水平差异等共模噪声。
-\end{itemize}
-
-典型线虫全脑钙成像实验使用高速共聚焦显微镜或光片显微镜，以约30 Hz帧率对线虫头部进行三维或二维时间序列成像。每一帧图像经过神经元分割和荧光提取后，可表示为向量$\mathbf{f}_t \in \mathbb{R}^N$，其中$N$为可识别神经元数量，$t = 1,2,\ldots,T$为时间帧索引。
-
-\subsection{光遗传学刺激}
-
-光遗传学（Optogenetics）利用光敏离子通道或光敏蛋白调节神经元活动\cite{boyden2005millisecond,deisseroth2011optogenetics}。在实验中，可以通过转基因技术在线虫特定神经元中表达光敏蛋白，我们使用ChrimsonS169A蛋白\cite{klapoetke2014independent}。当特定波长的光照射表达该蛋白的神经元时，光敏通道开放，离子流动改变膜电位，并进一步调节神经元活动。
-
-光刺激序列记录为二值信号：
-\begin{equation}
-    e_t =
-    \begin{cases}
-        1, & \text{第}t\text{帧处于光照期}, \\
-        0, & \text{其他}.
-    \end{cases}
-\end{equation}
-该信号可以从实验记录的光照区间转换得到。在强化学习框架中，$e_t$既可以作为离线训练数据中的记录动作$a_t^{\mathrm{rec}}$，也可以作为构造经验回放缓冲区的行为数据来源。
-
-\subsection{线虫品系}
-
-为在ASH感觉神经元中实现特异性的光遗传学操控，本实验采用转基因线虫品系，其携带的遗传构件为\texttt{Psra-6::ChrimsonS169A::Lin44::EGFP}。该构件以\textit{sra-6}启动子驱动表达，将转录严格限制在ASH神经元中\cite{troemel1995divergent}。编码区包含光敏离子通道ChrimsonS169A，后接Lin44序列与增强型绿色荧光蛋白（EGFP）的融合编码框，其中EGFP作为报告基因用于筛选阳性个体并确认表达模式。上述质粒通过显微注射导入线虫生殖腺，以获得稳定遗传的染色体外阵列转基因品系。在闭环光遗传学实验中，该品系与表达GCaMP8f钙指示剂的神经元共同使用，实现对ASH神经元的定时光照激活，同时通过全脑钙成像记录神经活动响应。
 
 \section{数据处理}
 
