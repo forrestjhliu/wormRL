@@ -6,16 +6,6 @@ WormRL面向线虫闭环光遗传学实验，目标是在神经活动实时输�
 
 数据读取层负责从历史实验文件中解析神经活动、神经元ID、时间戳和光刺激区间。状态构建层负责完成信号降噪、缺失值处理、PCA降维和帧堆叠。强化学习训练层包括离线SAC集成训练和在线DQN训练。闭环推理层则通过ZMQ接收实时帧数据，完成在线特征投影，并输出是否施加光刺激的动作。
 
-从代码实现角度看，主要模块包括：
-\begin{itemize}
-    \item \texttt{sac/data\_utils.py}：H5数据读取、状态构建、目标状态选择、奖励计算和在线特征投影；
-    \item \texttt{sac/train\_sac.py}：离线SAC集成训练、伪奖励评估、早停和最佳检查点保存；
-    \item \texttt{sac/mainline\_replay.py}：从H5生成ZMQ消息、按时间切分训练与测试、离线训练后逐帧回放推理；
-    \item \texttt{sac/zmq\_closed\_loop.py}：SAC策略的ZMQ闭环推理工作流；
-    \item \texttt{online/online\_trainer.py}：在线Dueling Double DQN训练循环；
-    \item \texttt{online/metrics.py}：在线训练日志、伪奖励评估和收敛性指标。
-\end{itemize}
-
 \section{生物技术基础}
 
 \subsection{钙成像技术}
@@ -114,11 +104,12 @@ WormRL面向线虫闭环光遗传学实验，目标是在神经活动实时输�
 \end{equation}
 本文将目标值定义为训练阶段AVA标准化活动的分位数：
 \begin{equation}
-    z_{\mathrm{AVA}}^{\mathrm{target}}
+    z^{\mathrm{target}}
     =
     Q_q\left(\{z_{\mathrm{AVA}}(t)\}_{t\in\mathcal{T}_{\mathrm{train}}}\right),
 \end{equation}
 其中$q$默认取$0.95$。该定义把目标从刺激条件下的群体平均状态改为单个可解释神经元的活动水平，使后续奖励和逐事件分析都围绕同一个AVA距离展开。旧的\texttt{post\_light\_mean}模式仅作为遗留数据分析脚本保留，不再用于新的训练和闭环分析。
+
 
 \section{虚拟ZMQ数据流}
 

@@ -5,31 +5,5 @@
 
 \section{源代码}
 
-GitHub开源。开源地址为：。
+GitHub开源。开源地址为\href{https://github.com/forrestjhliu/wormRL}{https://github.com/forrestjhliu/wormRL}.
 
-\section{离线SAC消融完整结果}
-
-表\ref{tab:appendix-sac-ablation-full}给出第4章离线SAC单因素消融的完整运行结果。所有配置均使用同一数据文件\texttt{data/training\_data/train\_20260507\_18-10-25/data\_loader\_saved.h5}，按时间顺序70\%训练、30\%验证，训练16000步，集成数为3。表中Action1表示训练轨迹上集成策略的二值动作1比例，预测刺激比例表示验证集上模型输出刺激的帧比例。验证集真实刺激比例为4.32\%，因此Precision、Recall和F1仅用于辅助观察策略与历史刺激时刻的重合程度。
-
-\begin{table}[htbp]
-    \centering
-    \caption{离线SAC单因素消融完整结果}
-    \label{tab:appendix-sac-ablation-full}
-    \begin{tabular}{lcccccccc}
-        \hline
-        配置 & PCA & $\lambda$ & Hard & Soft & Action1\% & 验证F1 & Precision & Recall \\
-        \hline
-        baseline & 6  & 4 & 4.2345 & 2.7854 & 42.52 & 0.0753 & 0.0399 & 0.6875 \\
-        pca4     & 4  & 4 & 7.4342 & 5.1784 & 54.32 & 0.0837 & 0.0452 & 0.5625 \\
-        pca8     & 8  & 4 & 4.0684 & 3.0709 & 34.00 & 0.0839 & 0.0444 & 0.7500 \\
-        pca10    & 10 & 4 & 5.3799 & 4.0887 & 40.89 & 0.1004 & 0.0535 & 0.8125 \\
-        pca12    & 12 & 4 & 4.9138 & 3.5117 & 23.25 & 0.0612 & 0.0333 & 0.3750 \\
-        $\lambda=1$ & 6 & 1 & 4.1918 & 2.9936 & 45.09 & 0.0823 & 0.0441 & 0.6250 \\
-        $\lambda=2$ & 6 & 2 & 5.1862 & 3.1814 & 34.58 & 0.0769 & 0.0417 & 0.5000 \\
-        $\lambda=6$ & 6 & 6 & 4.5343 & 3.0218 & 24.53 & 0.1023 & 0.0563 & 0.5625 \\
-        $\lambda=8$ & 6 & 8 & 5.7915 & 4.1132 & 55.96 & 0.0884 & 0.0472 & 0.6875 \\
-        \hline
-    \end{tabular}
-\end{table}
-
-完整CSV结果保存在\texttt{outputs/ablation\_20260507\_181025\_ofat/ablation\_summary.csv}；每个配置的训练日志、验证预测CSV、验证HTML和PC空间策略分布HTML保存在对应的子目录中。

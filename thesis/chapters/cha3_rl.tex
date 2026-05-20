@@ -14,7 +14,7 @@
 
 \section{奖励函数}
 
-本文奖励函数基于AVA标量目标距离的改进量，而不是光照后平均PCA状态的欧氏距离。设AVA标准化活动为$z_{\mathrm{AVA}}(t)$，目标为$z_{\mathrm{AVA}}^{\mathrm{target}}$，定义当前状态到目标的距离为
+奖励函数基于状态到目标状态$\mathbf{s}^{\mathrm{target}}$的L2距离改进量：
 \begin{equation}
     d_{\mathrm{AVA}}(t)
     =
@@ -22,9 +22,9 @@
 \end{equation}
 设奖励视野为$H$（默认$H=3$），定义单步原始奖励为
 \begin{equation}
-    r_t = d_{\mathrm{AVA}}(t)-d_{\mathrm{AVA}}(t+H).
+   r_t = d_{\mathrm{AVA}}(t)-d_{\mathrm{AVA}}(t+H).
 \end{equation}
-$r_t>0$表示经过$H$帧后AVA活动向目标靠近，$r_t<0$表示远离。早期\texttt{post\_light\_mean}模式下使用的PCA状态L2距离只用于遗留结果解释，不作为本文新的训练距离定义。
+$r_t>0$表示经过$H$帧后状态向目标靠近，$r_t<0$表示远离。
 
 \subsection{动作惩罚}
 
@@ -32,7 +32,7 @@ $r_t>0$表示经过$H$帧后AVA活动向目标靠近，$r_t<0$表示远离。早
 \begin{equation}
     r_t = r_t - \lambda \cdot a_t, \quad \lambda \ge 0.
 \end{equation}
-默认$\lambda=4$；消融实验中在$\{1,2,4,6,8\}$范围内搜索。惩罚在动作门控之后施加——仅当$a_t=1$时生效。
+默认$\lambda = 0.3$。惩罚在动作门控之后施加——仅当$a_t=1$时生效。
 
 \subsection{奖励标准化}
 
@@ -192,73 +192,6 @@ Actor损失最小化期望Q值与熵奖励之和的相反数：
 
 当三个指标各自在耐心窗口（默认2步）内持续低于对应阈值时触发早停。注意收敛得分衡量训练稳定性，不直接反映策略性能——模型选择仍需结合第\ref{sec:offline-metrics}节的离线性能指标。
 
-\section{在线Dueling Double DQN}
-
-在线模块需要从实时ZMQ数据流中持续学习，对推理延迟和更新稳定性有更高要求。因此，本文同时实现了基于Dueling Double DQN的在线训练方案，作为离线SAC管线之外的补充。
-
-\subsection{Dueling网络结构}
-
-Dueling DQN\cite{wang2016dueling}将Q函数分解为状态价值$V(s)$和动作优势$A(s,a)$：
-\begin{equation}
-    Q(s,a)
-    =
-    V(s)
-    +
-    \left(
-        A(s,a)
-        -
-        \frac{1}{|\mathcal{A}|}\sum_{a'}A(s,a')
-    \right).
-\end{equation}
-优势函数均值归零的约束使$V(s)$逼近真实状态价值。共享特征编码器为2层MLP（隐层维度128），$V(s)$和$A(s,a)$各接一层全连接头。
-
-\subsection{Double DQN目标}
-
-采用Double DQN\cite{vanhasselt2016deep}解耦动作选择与价值评估，抑制过估计：
-\begin{equation}
-    y_t
-    =
-    r_t
-    +
-    \gamma(1-d_t)
-    Q_{\theta^-}
-    \bigl(
-        s_{t+1},
-        \arg\max_a Q_\theta(s_{t+1},a)
-    \bigr).
-\end{equation}
-目标网络通过软更新同步：$\theta^- \leftarrow \tau\theta + (1-\tau)\theta^-$，默认$\tau=0.005$。
-
-\subsection{优先经验回放}
-
-在线训练使用优先经验回放（Prioritized Experience Replay, PER）\cite{schaul2016prioritized}。样本$i$的采样概率为
-\begin{equation}
-    P(i)
-    =
-    \frac{p_i^\alpha}{\sum_k p_k^\alpha},
-    \quad
-    p_i=|\delta_i|+10^{-8},
-\end{equation}
-其中$\delta_i$为TD误差，$\alpha$控制优先级强度。重要性采样权重修正采样偏差：
-\begin{equation}
-    w_i
-    =
-    \frac{(N \cdot P(i))^{-\beta}}
-    {\max_j w_j},
-\end{equation}
-$\beta$从初始值线性退火至1。
-
-\subsection{探索策略}
-
-使用$\varepsilon$-贪心策略：
-\begin{equation}
-    a_t =
-    \begin{cases}
-        \text{随机动作}, & \text{以概率 }\varepsilon, \\
-        \arg\max_a Q_\theta(s_t,a), & \text{以概率 }1-\varepsilon.
-    \end{cases}
-\end{equation}
-默认$\varepsilon$从$0.5$指数衰减至$0.05$。消融实验表明$\varepsilon_{\mathrm{start}}=0.5$显著优于更低的初始探索率。
 
 \section{Naive基线策略}
 
@@ -321,19 +254,19 @@ $L>0$说明策略倾向于在高奖励帧选择刺激。伪奖励衡量帧级选
 
 \subsection{逐事件距离改进量}
 
-考虑第$i$个光刺激事件（开始帧$s_i$，结束帧$e_i$），定义事件前$W_b=3$帧和事件后$W_a=5$帧的平均AVA目标距离：
+考虑第$i$个光刺激事件（开始帧$s_i$，结束帧$e_i$），定义事件前$W_b=3$帧和事件后$W_a=5$帧的平均距离：
 \begin{equation}
     d_{\mathrm{before}}^{(i)}
-    =\frac{1}{W_b}\sum_{k=1}^{W_b} d_{\mathrm{AVA}}(s_i-k),
+    =\frac{1}{W_b}\sum_{k=1}^{W_b} d(s_i-k),
     \qquad
     d_{\mathrm{after}}^{(i)}
-    =\frac{1}{W_a}\sum_{k=1}^{W_a} d_{\mathrm{AVA}}(e_i+k).
+    =\frac{1}{W_a}\sum_{k=1}^{W_a} d(e_i+k).
 \end{equation}
 窗口平均减少钙成像信号的逐帧随机波动。逐事件改进量为
 \begin{equation}
     \Delta_i = d_{\mathrm{before}}^{(i)} - d_{\mathrm{after}}^{(i)}.
 \end{equation}
-$\Delta_i>0$表示刺激后AVA活动向目标靠近，$\Delta_i<0$表示远离。
+$\Delta_i>0$表示刺激后状态向目标靠近，$\Delta_i<0$表示远离。
 
 \subsection{聚合指标与有效性门槛}
 

@@ -11,7 +11,7 @@ import numpy as np
 import zmq
 
 print(
-    "[legacy] scripts/legacy/post_light_mean/legacy_post_light_mean_naive_baseline.py preserves the "
+    "[legacy] scripts/legacy_post_light_mean_naive_baseline.py preserves the "
     "old post_light_mean naive baseline for historical analysis. Do not use it "
     "for new AVA-target experiments."
 )
@@ -67,7 +67,7 @@ try:
         resolve_post_light_frame_offsets,
     )
 except ImportError:
-    from legacy_post_light_mean_target import (
+    from scripts.legacy.post_light_mean.legacy_post_light_mean_target import (
         light_event_end_indices,
         resolve_post_light_frame_offsets,
     )
@@ -774,21 +774,12 @@ def compute_offline_metrics(
     states = states[:t]
 
     # 统一奖励信号计算（修改 horizon 或 reward 策略只需改 data_utils.compute_reward_signal 一处）
-    target_flat = np.asarray(target_state, dtype=np.float32).reshape(-1)
-    if target_flat.shape[0] == 1:
-        reward_distance_kwargs: dict[str, Any] = {
-            "distance_mode": "target_neuron",
-            "distance_state_index": int(selected_idx),
-        }
-    else:
-        reward_distance_kwargs = {"distance_mode": "euclidean"}
     raw, _stats = compute_reward_signal(
         states,
-        target=target_flat,
+        target=np.asarray(target_state, dtype=np.float32).reshape(-1),
         action_mask=None,
         normalize=False,
         clip=0.0,
-        **reward_distance_kwargs,
     )
     # 使用 compute_reward_signal 返回的 start/end（与内部一致）
     start = int(_stats["start_index"])
@@ -891,21 +882,12 @@ def save_diagnostics_plot(
     end = int(metrics["eval_end_exclusive"])
 
     # 统一奖励信号（可视化用，与 compute_offline_metrics 逻辑一致）
-    target_flat = np.asarray(target_state, dtype=np.float32).reshape(-1)
-    if target_flat.shape[0] == 1:
-        reward_distance_kwargs: dict[str, Any] = {
-            "distance_mode": "target_neuron",
-            "distance_state_index": int(selected_idx),
-        }
-    else:
-        reward_distance_kwargs = {"distance_mode": "euclidean"}
     raw_reward, _ = compute_reward_signal(
         states,
-        target=target_flat,
+        target=np.asarray(target_state, dtype=np.float32).reshape(-1),
         action_mask=None,
         normalize=False,
         clip=0.0,
-        **reward_distance_kwargs,
     )
     reward_raw = raw_reward
     if reward_on_action_only:
