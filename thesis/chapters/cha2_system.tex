@@ -1,11 +1,86 @@
 \chapter{闭环控制系统}
 
+本文使用的线虫闭环光遗传学数据来自ASH和AWC相关转基因品系；对于ASH光激活实验，已有构件为\texttt{Psra-6::ChrimsonS169A::Lin44::EGFP}：\textit{sra-6}启动子将光敏蛋白表达限制在ASH感觉神经元中，ChrimsonS169A作为光激活元件，EGFP用于筛选和确认表达位置\cite{troemel1995divergent,klapoetke2014independent}。
+
+成像端采用红色和绿色两个原始荧光通道，并由二者计算一个比率通道，即“2个原始通道 + 1个派生通道”。绿色通道主要来自GCaMP8f钙指示剂，反映神经活动相关的钙信号\cite{zhang2023fast}；红色通道来自相对稳定的CyOFP参考信号\cite{chu2016non}；比率通道由绿色信号与红色信号归一化得到，用于减弱运动、光漂白和表达量差异造成的共模误差。后续系统实现并不把品系名称硬编码进算法，而是把每一帧统一表示为神经元ID、三通道荧光矩阵和光刺激记录。
+
 \section{系统总体架构}
 
 WormRL面向线虫闭环光遗传学实验，目标是在神经活动实时输入的条件下输出二值光刺激动作。系统由四个层次组成：数据读取层、状态构建层、强化学习训练层和闭环推理层。
 
 数据读取层负责从历史实验文件中解析神经活动、神经元ID、时间戳和光刺激区间。状态构建层负责完成信号降噪、缺失值处理、PCA降维和帧堆叠。强化学习训练层包括离线SAC集成训练和在线DQN训练。闭环推理层则通过ZMQ接收实时帧数据，完成在线特征投影，并输出是否施加光刺激的动作。
 
+图\ref{fig:wormrl-system-pipeline}概括了从CBMI成像处理到WormRL策略训练、闭环推理和效果分析的完整pipeline。
+
+\begin{figure}[htbp]
+    \centering
+    \small
+    \resizebox{\textwidth}{!}{%
+    \begin{tikzpicture}[
+        node distance=0.72cm and 0.58cm,
+        block/.style={
+            rectangle,
+            rounded corners=2pt,
+            draw=#1!70!black,
+            fill=#1!8,
+            very thick,
+            align=center,
+            text width=2.45cm,
+            minimum height=1.05cm,
+            inner sep=4pt
+        },
+        cbmi/.style={block=orange},
+        wormrl/.style={block=blue},
+        control/.style={block=green},
+        analysis/.style={block=gray},
+        arrow/.style={-{Latex[length=2.4mm]}, very thick},
+        dashedarrow/.style={-{Latex[length=2.4mm]}, very thick, dashed}
+    ]
+        \node[cbmi] (sample) {线虫实验端\\显微镜/相机\\红光刺激};
+        \node[cbmi, right=of sample] (cbmi) {CBMI处理\\神经元追踪/ID\\荧光提取};
+        \node[cbmi, right=of cbmi] (stream) {统一数据流\\H5记录\\或ZMQ帧};
+
+        \node[wormrl, below=1.00cm of stream] (state) {WormRL状态构建\\通道选择/补缺\\降噪/PCA/帧堆叠};
+        \node[wormrl, left=of state] (train) {离线训练\\AVA目标/奖励\\SAC集成\\Naive基线};
+        \node[control, right=of state] (infer) {闭环推理\\策略概率\\阈值判定\\安全门控};
+        \node[control, right=of infer] (labjack) {LabJack输出\\二值光刺激\\作用回线虫};
+        \node[analysis, below=1.00cm of state] (analysis) {日志与分析\\伪奖励/FQE\\逐事件改进量};
+
+        \draw[arrow] (sample) -- (cbmi);
+        \draw[arrow] (cbmi) -- (stream);
+        \draw[arrow] (stream) -- node[right, font=\scriptsize] {离线/在线帧数据} (state);
+        \draw[arrow] (state) -- (train);
+        \draw[arrow] (train) |- node[pos=0.27, above, font=\scriptsize] {策略检查点} (infer);
+        \draw[arrow] (state) -- (infer);
+        \draw[arrow] (infer) -- (labjack);
+        \draw[arrow] (labjack.east) to[out=0,in=-35,looseness=1.15] node[below, font=\scriptsize] {光刺激反馈} (sample.south east);
+        \draw[arrow] (train) |- (analysis);
+        \draw[arrow] (infer) |- (analysis);
+        \draw[dashedarrow] (analysis) -| node[pos=0.25, below, font=\scriptsize] {模型筛选/实验复盘} (train);
+    \end{tikzpicture}
+    }
+    \caption{WormRL闭环光遗传控制项目总体pipeline。CBMI模块负责成像数据处理、神经元定位/追踪、荧光信号提取与实验端光刺激接口；WormRL在此基础上完成状态构建、离线策略训练、闭环推理和效果分析。}
+    \label{fig:wormrl-system-pipeline}
+\end{figure}
+
+\section{生物技术基础}
+
+在实际钙成像实验中，我们使用双通道荧光记录：
+\begin{itemize}
+    \item \textbf{绿色通道（Green）}：GCaMP荧光信号，依赖钙离子浓度，反映神经活动强度；
+    \item \textbf{红色通道（Red）}：共表达的红色荧光蛋白，通常作为相对稳定的内参信号；
+    \item \textbf{比率通道（Ratio）}：绿色通道与红色通道的比值，可部分消除运动伪影、光漂白和表达水平差异等共模噪声。
+\end{itemize}
+
+光遗传的红光刺激序列记录为二值信号：
+\begin{equation}
+    e_t =
+    \begin{cases}
+        1, & \text{第}t\text{帧处于光照期}, \\
+        0, & \text{其他}.
+    \end{cases}
+\end{equation}
+该信号可以从实验记录的光照区间转换得到。在强化学习框架中，$e_t$既可以作为离线训练数据中的记录动作$a_t^{\mathrm{rec}}$，也可以作为构造经验回放缓冲区的行为数据来源。
 
 \section{数据处理}
 

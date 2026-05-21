@@ -149,6 +149,44 @@ Actor损失最小化期望Q值与熵奖励之和的相反数：
 \end{equation}
 当实际熵高于$\bar{\mathcal{H}}$时梯度下降降低$\alpha$，抑制熵奖励权重；当实际熵低于$\bar{\mathcal{H}}$时$\alpha$上升，鼓励探索。
 
+\subsection{优化流程与更新顺序}
+
+上述损失函数只给出了各个参数的优化目标；实际训练时，SAC采用基于经验池的小批量随机梯度下降。本文实现中，Actor与Critic不是两个完全异步运行的过程，也不是在同一时刻并行写入参数。二者在同一个训练迭代内按固定顺序交替更新：首先用当前策略和目标Critic网络构造Bellman目标，更新两个Critic网络；随后在更新后的Critic估计上更新Actor；接着更新温度参数$\alpha$；最后对目标Critic网络进行软更新。
+
+这种顺序更新仍然属于Actor--Critic联合优化，因为Actor和Critic在每个训练迭代中都会被更新，并且Actor的梯度依赖Critic给出的动作价值估计。其“不同步”仅体现在梯度步骤的先后顺序上，而不是算法层面的异步采样或异步参数服务器更新。Critic更新使$Q_{\theta_i}$逼近当前软Bellman目标，Actor更新则根据最新的$Q$估计提高高价值动作概率并保持适度熵。
+
+这里需要区分两组Critic参数。$\theta_i$表示在线Critic网络参数，直接通过优化器最小化$\mathcal{L}_Q(\theta_i)$；$\theta_i^-$表示目标Critic网络参数，上标``$-$''不是负号，而是表示用于构造TD目标的滞后副本。目标网络不直接对$\mathcal{L}_Q$反向传播，而是在每次在线Critic更新后按比例$\tau$向$\theta_i$缓慢靠近：
+\begin{equation}
+    \theta_i^- \leftarrow (1-\tau)\theta_i^-+\tau\theta_i,\quad i=1,2.
+\end{equation}
+这样做可以避免TD目标随在线Critic每一步剧烈变化，从而提高离线训练稳定性。完整训练流程如算法\ref{algo:offline-discrete-sac}所示，其中$\eta_Q$、$\eta_\pi$和$\eta_\alpha$表示学习率；实际实现使用Adam优化器，伪代码用梯度下降形式表示一次参数更新。
+
+\clearpage
+\begin{algorithm}[H]
+  \SetAlgoLined
+  \KwData{经验池$\mathcal{D}$，Actor参数$\phi$，在线Critic参数$\theta_1,\theta_2$，目标Critic参数$\theta_1^-,\theta_2^-$，温度参数$\alpha$}
+  \KwResult{训练后的策略$\pi_\phi(a|s)$和Critic估计$Q_{\theta_1},Q_{\theta_2}$}
+
+  初始化$\theta_i^- \leftarrow \theta_i,\; i=1,2$\;
+  \For{$k=1,2,\ldots,K_{\mathrm{upd}}$}{
+    从经验池采样mini-batch $(s,a,r,s',d)\sim\mathcal{D}$\;
+    用当前Actor计算$\pi_\phi(\cdot|s')$，并用目标Critic计算
+    $V(s')=\sum_{a'}\pi_\phi(a'|s')\left[\min_i Q_{\theta_i^-}(s',a')-\alpha\log\pi_\phi(a'|s')\right]$\;
+    构造TD目标$y=r+\gamma(1-d)V(s')$\;
+    固定Actor与目标Critic，更新在线Critic：
+    $\theta_i \leftarrow \theta_i-\eta_Q\nabla_{\theta_i}\mathcal{L}_Q(\theta_i),\; i=1,2$\;
+    用更新后的在线Critic计算$\min_i Q_{\theta_i}(s,a)$，更新Actor：
+    $\phi \leftarrow \phi-\eta_\pi\nabla_\phi\mathcal{L}_{\pi}(\phi)$\;
+    根据策略熵与目标熵的差异更新温度参数：
+    $\alpha \leftarrow \alpha-\eta_\alpha\nabla_\alpha\mathcal{L}_\alpha$\;
+    软更新目标Critic：
+    $\theta_i^- \leftarrow (1-\tau)\theta_i^-+\tau\theta_i,\; i=1,2$\;
+  }
+  \caption{离线离散SAC的Actor--Critic优化流程}
+  \label{algo:offline-discrete-sac}
+\end{algorithm}
+\vspace{1.5\baselineskip}
+
 \subsection{向量化集成训练}
 
 为降低单agent的策略方差，训练$N_{\mathrm{agents}}$个独立SAC agent构成集成。本文离线消融实验使用$N_{\mathrm{agents}}=3$；实现层面支持通过配置修改集成规模。推理时取所有agent动作概率的均值。
@@ -198,12 +236,14 @@ Actor损失最小化期望Q值与熵奖励之和的相反数：
 作为可解释对照，系统实现了基于规则的Naive策略。该策略分为三步：
 
 \begin{enumerate}
-    \item 计算每个神经元在光照期与非光照期的平均活动差异，选择光响应最强的神经元；
-    \item 估计光照方向（使该神经元活动增强或减弱）；
-    \item 若光照方向有助于将神经元活动推向目标，输出$a_t=1$，否则输出$a_t=0$。
+    \item 计算$z_{AVA},\sigma_{AVA}$；
+    \item 若AVA值低于threshold，则预备打光；
+    \item 检查当前帧是否达到duty cap，即每段时长interval的间隔内不能打光超过一定频率。若未达到，则打光
 \end{enumerate}
 
-Naive策略支持死区和冷却时间参数，防止过于频繁的刺激。其与RL策略在第\ref{sec:offline-metrics}节描述的伪奖励框架下进行比较——若RL策略的伪奖励无法稳定超过Naive基线，则说明当前状态表示或奖励函数需要改进。
+Naive策略支持死区和冷却时间参数，防止过于频繁的刺激。其与RL策略在第\ref{sec:offline-metrics}节描述的伪奖励框架下进行比较。
+
+理论上，我们在神经网络中输入了$z_{AVA}$，baseline policy，相当于是输入仅为1维的未训练的神经网络。强化学习agent性能一定能超过baseline，这也与我们在实验中观察到的一致。
 
 \section{离线性能指标}
 \label{sec:offline-metrics}
