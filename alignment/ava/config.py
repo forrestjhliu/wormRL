@@ -1,10 +1,22 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 
 from sac.config import DEFAULT_TRAIN_CONFIG
 
 SMOOTHED_SIGNAL_FIELD = "smoothed_signals"
+
+DEFAULT_AVA_H5_INPUT_PATH = (
+    Path("outputs")
+    / "closed_loop_data"
+    / "post_analyze_full_20260519_21-59-46"
+    / "data_loader_saved.h5"
+)
+DEFAULT_PCA_OUTPUT_DIR = Path("outputs") / "PCA"
+DEFAULT_ALIGNMENT_OUTPUT_DIR = Path("outputs") / "alignment"
+DEFAULT_AVA_HTML_FILENAME = "ava_point_cloud.html"
+DEFAULT_AVA_JSON_FILENAME = "ava_identification.json"
 
 
 @dataclass(frozen=True)

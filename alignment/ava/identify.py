@@ -1,12 +1,18 @@
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from .config import AvaIdentificationConfig
+from .config import (
+    DEFAULT_ALIGNMENT_OUTPUT_DIR,
+    DEFAULT_AVA_H5_INPUT_PATH,
+    DEFAULT_AVA_JSON_FILENAME,
+    AvaIdentificationConfig,
+)
 from .improvement import compute_light_end_improvement
 from .io import load_ava_h5_data
 
@@ -78,7 +84,7 @@ class AvaIdentificationResult:
 
 
 def identify_ava_pair(
-    h5_path: str | Path,
+    h5_path: str | Path = DEFAULT_AVA_H5_INPUT_PATH,
     config: AvaIdentificationConfig | None = None,
 ) -> AvaIdentificationResult:
     """Identify an AVA pair candidate from one worm H5 file."""
@@ -163,6 +169,31 @@ def identify_ava_pair(
         config=cfg,
         source_metadata={**data.metadata, "path": str(data.path)},
     )
+
+
+def write_ava_identification_json(
+    h5_path: str | Path = DEFAULT_AVA_H5_INPUT_PATH,
+    *,
+    output_path: str | Path | None = None,
+    output_dir: str | Path = DEFAULT_ALIGNMENT_OUTPUT_DIR,
+    case_name: str | None = None,
+    result: AvaIdentificationResult | None = None,
+    config: AvaIdentificationConfig | None = None,
+) -> Path:
+    """Write the core AVA identification result as JSON."""
+
+    identification = result or identify_ava_pair(h5_path, config=config)
+    out_path = Path(output_path) if output_path is not None else _default_json_path(
+        h5_path,
+        output_dir=output_dir,
+        case_name=case_name,
+    )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(
+        json.dumps(identification.to_dict(), indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    return out_path
 
 
 def _select_top_positive_columns(improvement: np.ndarray, top_n: int) -> np.ndarray:
@@ -393,3 +424,18 @@ def _event_summary(
         "skipped_event_count": int(len(skipped)),
         "events": event_rows,
     }
+
+
+def _default_json_path(
+    h5_path: str | Path,
+    *,
+    output_dir: str | Path,
+    case_name: str | None,
+) -> Path:
+    name = case_name or Path(h5_path).parent.name or Path(h5_path).stem
+    return Path(output_dir) / _safe_path_name(name) / DEFAULT_AVA_JSON_FILENAME
+
+
+def _safe_path_name(value: str) -> str:
+    safe = "".join(char if char.isalnum() or char in "_.-" else "_" for char in str(value).strip())
+    return safe or "ava_alignment"

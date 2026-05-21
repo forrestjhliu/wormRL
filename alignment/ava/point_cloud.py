@@ -9,19 +9,25 @@ import h5py
 import numpy as np
 import plotly.graph_objects as go
 
-from .config import AvaIdentificationConfig
-from .identify import AvaIdentificationResult, identify_ava_pair
-from .io import load_ava_h5_data
+from .config import (
+    DEFAULT_ALIGNMENT_OUTPUT_DIR,
+    DEFAULT_AVA_H5_INPUT_PATH,
+    DEFAULT_AVA_HTML_FILENAME,
+    DEFAULT_PCA_OUTPUT_DIR,
+    AvaIdentificationConfig,
+)
+from .coordinates import nanmedian_no_warning
+from .identify import AvaIdentificationResult, identify_ava_pair, write_ava_identification_json
+from .io import DEFAULT_COORDINATE_KEYS, load_ava_h5_data
 
 
-DEFAULT_ALIGNMENT_OUTPUT_DIR = Path("outputs") / "alignment"
 OUTPUT_FONT_SIZE = 24
 OUTPUT_TITLE_FONT_SIZE = 32
 AXIS_TICK_FONT_SIZE = 12
 
 
 def build_ava_point_cloud_figure(
-    h5_path: str | Path,
+    h5_path: str | Path = DEFAULT_AVA_H5_INPUT_PATH,
     *,
     result: AvaIdentificationResult | None = None,
     config: AvaIdentificationConfig | None = None,
@@ -141,7 +147,7 @@ def build_ava_point_cloud_figure(
 
 
 def write_ava_point_cloud_html(
-    h5_path: str | Path,
+    h5_path: str | Path = DEFAULT_AVA_H5_INPUT_PATH,
     *,
     output_path: str | Path | None = None,
     output_dir: str | Path = DEFAULT_ALIGNMENT_OUTPUT_DIR,
@@ -174,7 +180,7 @@ def write_ava_point_cloud_html(
 
 
 def write_pca_log_point_cloud_htmls(
-    pca_output_dir: str | Path = Path("outputs") / "PCA",
+    pca_output_dir: str | Path = DEFAULT_PCA_OUTPUT_DIR,
     *,
     output_dir: str | Path = DEFAULT_ALIGNMENT_OUTPUT_DIR,
     config: AvaIdentificationConfig | None = None,
@@ -204,6 +210,72 @@ def write_pca_log_point_cloud_htmls(
     return paths
 
 
+def write_pca_log_alignment_outputs(
+    pca_output_dir: str | Path = DEFAULT_PCA_OUTPUT_DIR,
+    *,
+    output_dir: str | Path = DEFAULT_ALIGNMENT_OUTPUT_DIR,
+    config: AvaIdentificationConfig | None = None,
+    coordinate_mode: str = "centered_median",
+    selected_timepoint: int | None = None,
+    include_plotlyjs: bool | str = True,
+) -> list[dict[str, Path]]:
+    """Generate JSON and point-cloud HTML outputs for every PCA diagnostics JSON file."""
+
+    outputs: list[dict[str, Path]] = []
+    for diagnostics_path in sorted(Path(pca_output_dir).glob("*/ava_pca_diagnostics.json")):
+        payload = json.loads(diagnostics_path.read_text(encoding="utf-8"))
+        h5_path = Path(payload["h5_path"])
+        ava_id = int(payload["ava_id"])
+        outputs.append(
+            write_ava_alignment_outputs(
+                h5_path,
+                output_dir=output_dir,
+                case_name=diagnostics_path.parent.name,
+                config=config,
+                reference_ava_ids=[ava_id],
+                coordinate_mode=coordinate_mode,
+                selected_timepoint=selected_timepoint,
+                include_plotlyjs=include_plotlyjs,
+            )
+        )
+    return outputs
+
+
+def write_ava_alignment_outputs(
+    h5_path: str | Path = DEFAULT_AVA_H5_INPUT_PATH,
+    *,
+    output_dir: str | Path = DEFAULT_ALIGNMENT_OUTPUT_DIR,
+    case_name: str | None = None,
+    config: AvaIdentificationConfig | None = None,
+    reference_ava_ids: Iterable[int] | None = None,
+    coordinate_mode: str = "centered_median",
+    selected_timepoint: int | None = None,
+    include_plotlyjs: bool | str = True,
+) -> dict[str, Path]:
+    """Write both the AVA JSON result and interactive point-cloud HTML."""
+
+    result = identify_ava_pair(h5_path, config=config)
+    json_path = write_ava_identification_json(
+        h5_path,
+        output_dir=output_dir,
+        case_name=case_name,
+        result=result,
+        config=config,
+    )
+    html_path = write_ava_point_cloud_html(
+        h5_path,
+        output_dir=output_dir,
+        case_name=case_name,
+        result=result,
+        config=config,
+        reference_ava_ids=reference_ava_ids,
+        coordinate_mode=coordinate_mode,
+        selected_timepoint=selected_timepoint,
+        include_plotlyjs=include_plotlyjs,
+    )
+    return {"json": json_path, "html": html_path}
+
+
 def _plot_coordinates(
     h5_path: str | Path,
     *,
@@ -215,30 +287,18 @@ def _plot_coordinates(
     if mode in {"centered_median", "centered-median", "median"}:
         return np.asarray(fallback_coordinates, dtype=np.float32), "centered median coordinates"
     if mode in {"raw_mean", "absolute_mean", "mean"}:
-        with h5py.File(h5_path, "r") as h5f:
-            coords = np.stack(
-                [
-                    np.nanmean(
-                        np.asarray(h5f[f"data_loader/metadata/{axis}"][:], dtype=np.float32),
-                        axis=1,
-                    )
-                    for axis in ("cx", "cy", "cz")
-                ],
-                axis=1,
-            ).astype(np.float32)
+        coord_arrays = _load_raw_coordinate_arrays(h5_path)
+        coords = np.stack(
+            [np.nanmean(arr, axis=1) for arr in coord_arrays],
+            axis=1,
+        ).astype(np.float32)
         return coords, "raw mean coordinates"
     if mode in {"raw_median", "absolute_median"}:
-        with h5py.File(h5_path, "r") as h5f:
-            coords = np.stack(
-                [
-                    np.nanmedian(
-                        np.asarray(h5f[f"data_loader/metadata/{axis}"][:], dtype=np.float32),
-                        axis=1,
-                    )
-                    for axis in ("cx", "cy", "cz")
-                ],
-                axis=1,
-            ).astype(np.float32)
+        coord_arrays = _load_raw_coordinate_arrays(h5_path)
+        coords = np.stack(
+            [nanmedian_no_warning(arr, axis=1) for arr in coord_arrays],
+            axis=1,
+        ).astype(np.float32)
         return coords, "raw median coordinates"
     if mode != "timepoint":
         raise ValueError(
@@ -246,10 +306,7 @@ def _plot_coordinates(
             f"or 'timepoint', got {coordinate_mode!r}"
         )
 
-    with h5py.File(h5_path, "r") as h5f:
-        cx = np.asarray(h5f["data_loader/metadata/cx"][:], dtype=np.float32)
-        cy = np.asarray(h5f["data_loader/metadata/cy"][:], dtype=np.float32)
-        cz = np.asarray(h5f["data_loader/metadata/cz"][:], dtype=np.float32)
+    cx, cy, cz = _load_raw_coordinate_arrays(h5_path)
     if cx.shape != cy.shape or cx.shape != cz.shape:
         raise ValueError(f"coordinate arrays do not share a shape: {cx.shape}, {cy.shape}, {cz.shape}")
 
@@ -258,6 +315,11 @@ def _plot_coordinates(
         raise ValueError(f"selected_timepoint out of range: {timepoint}, valid=[0,{cx.shape[1] - 1}]")
     coords = np.stack([cx[:, timepoint], cy[:, timepoint], cz[:, timepoint]], axis=1).astype(np.float32)
     return coords, f"timepoint {timepoint}"
+
+
+def _load_raw_coordinate_arrays(h5_path: str | Path) -> list[np.ndarray]:
+    with h5py.File(h5_path, "r") as h5f:
+        return [np.asarray(h5f[key][:], dtype=np.float32) for key in DEFAULT_COORDINATE_KEYS]
 
 
 def _all_neuron_trace(
@@ -449,7 +511,7 @@ def _default_html_path(
     case_name: str | None,
 ) -> Path:
     name = case_name or Path(h5_path).parent.name or Path(h5_path).stem
-    return Path(output_dir) / _safe_path_name(name) / "ava_point_cloud.html"
+    return Path(output_dir) / _safe_path_name(name) / DEFAULT_AVA_HTML_FILENAME
 
 
 def _safe_path_name(value: str) -> str:
