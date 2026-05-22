@@ -1,126 +1,228 @@
-﻿# SAC Offline Training + Online Integration Guide
+# WormRL Internal README
 
-本项目用于：
-1. 从历史神经信号与打光记录中离线训练离散动作 SAC 策略。
-2. 输出可复用的模型产物（PCA、目标状态、checkpoint）。
-3. 为在线闭环系统提供可对接的策略模块。
+This repository trains and runs discrete-action SAC policies for closed-loop optogenetics on worm calcium-imaging data. The current codebase has two primary workflows and they must stay separate.
 
-## 目录结构
+## Current Contract
+
+1. `sac/mainline_replay.py` is the offline model-development loop.
+   It reads a complete H5 file directly, builds feature matrices directly from H5, does a time split, trains on the early frames, validates on the later frames, and writes model-test artifacts. It does not subscribe to ZMQ, publish ZMQ, or replay checkpoints.
+
+2. `sac/zmq_closed_loop.py` is the actual worm closed-loop program.
+   It trains/prepares from H5, then runs online inference from ZMQ frames. `real` mode subscribes to external microscope ZMQ. `dummy` mode self-publishes H5-derived fake ZMQ frames to test the subscriber, online projection, inference guard, and optional LabJack output.
+
+3. Training does not need ZMQ.
+   Training needs `features: [T, neurons]` and `light: [T]`. These come from H5 through `sac/h5_to_feature.py`.
+
+4. ZMQ is a communication layer for online inference and dummy dry runs.
+   `sac/h5_to_zmq.py` should not be part of the normal training path.
+
+5. Use the pixi environment.
+   Run commands as `pixi run python ...` unless there is a specific reason not to.
+
+## Recommended Offline Validation Data
+
+Use this as the first default for offline model-parameter testing:
 
 ```text
-framework/
-├─ sac/                         # 训练与基线核心代码
-│  ├─ train_sac.py              # SAC 训练入口
-│  ├─ naive_policy_baseline.py  # Naive baseline 入口
-│  ├─ data_utils.py             # H5 读取、PCA、replay 构建
-│  ├─ sac_agent.py              # 离散 SAC 模型与 Replay
-│  └─ config.py                 # 训练配置与 CLI 参数默认值
-├─ scripts/                     # 可视化与分析脚本
-├─ data/                        # 本地数据（默认忽略提交）
-├─ outputs/                     # 训练输出与日志（默认忽略提交）
-├─ CBMI-pipeline-python-main/   # 可选参考的上游 CBMI 代码（本项目不直接 import）
-└─ README.md
+data/Raw_Data/20260316_immobile_OptoAct_AWCON/w4/data_loader_saved.h5
 ```
 
-## 环境要求
+Why:
+- 3605 frames, about 2.0 minutes at 30 fps.
+- 113 neurons.
+- `green`, `red`, and `ratio` have no missing feature pairs.
+- 16 light events, about 5 frames each.
+- The current 70/30 time split has similar light statistics:
+  - train: light ratio about 2.18%, about 7.85 events/min, 11 events
+  - test: light ratio about 2.31%, about 8.32 events/min, 5 events
 
-- Python >= 3.9
-- 推荐依赖：`requirements.txt`
+Second choice:
 
-安装依赖：
+```text
+data/Raw_Data/20260316_immobile_OptoAct_AWCON/w5/data_loader_saved.h5
+```
+
+It also has clean feature coverage, but the 30% validation segment has only 2 light events, so metrics are noisier.
+
+Avoid using `outputs/closed_loop_data/*` as the main 70/30 validation set. Those files often have very different train/test light frequencies because they are closed-loop outputs. They are useful for stress tests or behavior analysis, not clean parameter validation.
+
+## Split Behavior
+
+The mainline split is currently a direct chronological split:
+
+```text
+split_idx = floor(total_frames * split_ratio)
+train = frames[:split_idx]
+test  = frames[split_idx:]
+```
+
+Default `split_ratio` is `0.70`.
+
+If train/test light frequency differs strongly, do not trust a single 70/30 score as a clean validation result. Compare train/test light ratio, event count, and events per minute. For unstable data, prefer a block-based or event-balanced validation design before drawing conclusions.
+
+## Main Commands
+
+### Offline Model Test
 
 ```bash
-pip install -r requirements.txt
+pixi run python -c "
+from pathlib import Path
+from sac.mainline_replay import run_mainline_split
+
+run_mainline_split(
+    h5_path=Path('data/Raw_Data/20260316_immobile_OptoAct_AWCON/w4/data_loader_saved.h5'),
+    out_dir=Path('outputs/mainline_model_test'),
+    split_ratio=0.70,
+    signal_source='green',
+    channel_index=1,
+    device='cuda:0',
+)
+"
 ```
 
-## 数据格式要求
+`run_train_zmq_split()` still exists only as a compatibility wrapper. New code should call `run_mainline_split()`.
 
-训练入口默认支持两种 H5：
-
-1. `data_loader_saved.h5`（推荐）
-- `data_loader/dataframes/{green,red,ratio}/ori_dataframe/table`
-- `data_loader/highlight_data/light_on_interval_in_volume`
-
-2. 兼容旧结构（`D/{green,red,ratio}` + `E` 或相关兼容字段；旧数据通常只有 `ratio`）
-
-`data_utils.load_h5()` 会自动做字段兼容和时间轴对齐。默认通道只需要改 `sac/config.py` 里的 `DEFAULT_SIGNAL_SOURCE`，可选值为 `green` / `red` / `ratio`；命令行也可以临时用 `--signal_source` 覆盖。
-
-## 快速开始
-
-### 1) 训练 SAC
+### Closed-Loop Dummy Dry Run
 
 ```bash
-python -m sac.train_sac \
-  --h5_path "data/Raw Data/20260311/data_loader_saved.h5" \
-  --signal_source green \
-  --out_dir "outputs/runs_discrete_sac" \
-  --device "cuda:0"
+pixi run python -c "
+from pathlib import Path
+from sac.zmq_closed_loop import run_online_workflow
+
+run_online_workflow(
+    h5_path=Path('data/Raw_Data/20260316_immobile_OptoAct_AWCON/w4/data_loader_saved.h5'),
+    out_dir=Path('outputs/closed_loop_dummy'),
+    mode='dummy',
+    limit_frames=200,
+    signal_source='green',
+    channel_index=1,
+    labjack_enabled=False,
+)
+"
 ```
 
-常用参数：
-- `--ensemble_n`：集成 agent 数量
-- `--signal_source`：训练信号源，支持 `green` / `red` / `ratio`，默认来自 `sac/config.py` 的 `DEFAULT_SIGNAL_SOURCE`
-- `--updates`：每个 agent 的训练步数
-- `--eval_every`：评估间隔
-- `--early_stop` / `--no-early_stop`：是否早停
-- `--pca_dim`、`--stack_frames`：状态构造维度
-- `--target_mode`：`mean_last` / `from_index` / `from_file`
-
-### 2) 运行 Naive Baseline
+### Closed-Loop Real Mode
 
 ```bash
-python -m sac.naive_policy_baseline \
-  --h5_path "data/Raw Data/20260311/data_loader_saved.h5" \
-  --signal_source green \
-  --out_dir "outputs/runs_naive_policy"
+pixi run python -c "
+from pathlib import Path
+from sac.zmq_closed_loop import run_online_workflow
+
+run_online_workflow(
+    h5_path=Path('data/Raw_Data/20260316_immobile_OptoAct_AWCON/w4/data_loader_saved.h5'),
+    out_dir=Path('outputs/closed_loop_real'),
+    mode='real',
+    zmq_host='127.0.0.1',
+    zmq_port=33091,
+    signal_source='green',
+    channel_index=1,
+    max_frames=1000,
+    labjack_enabled=True,
+)
+"
 ```
 
-## 训练产物说明
+Use `labjack_enabled=True` only when the hardware output should actually be active.
 
-`outputs/runs_discrete_sac/` 下关键文件：
+### Syntax and Import Smoke Checks
 
-- `config.json`：训练参数快照
-- `dataset_stats.json`：数据统计
-- `target_state.npy`：目标状态向量
-- `pca_components.npy` / `pca_mean.npy`：PCA 变换参数
-- `checkpoints/agent_XX.pt`：模型权重
-- `train_log.jsonl`：训练过程日志
-- `agent_stop_summary.json`：每个 agent 的收敛摘要
-- `ensemble_summary.json`：集成策略统计
+```bash
+pixi run python -m py_compile sac/h5_to_feature.py sac/mainline_replay.py sac/zmq_closed_loop.py
+pixi run python -c "from sac.mainline_replay import run_mainline_split; from sac.zmq_closed_loop import run_online_workflow; from sac.h5_to_feature import load_h5_frame_data; print('imports ok')"
+```
 
-## 与在线闭环对接建议
+## Data Flow
 
-在线系统建议按如下链路接入：
+### Mainline
 
-1. 订阅实时帧（ZMQ）
-2. 对关键神经元在线降噪
-3. 复用训练时 PCA + 堆叠方式构造 state
-4. 载入 `checkpoints` 推理得到 action
-5. 将 action 映射为 LabJack 协议（仅控制 `eioStates[7]`）
+```text
+H5
+  -> h5_to_feature.load_h5_frame_data()
+  -> features/light/frame_times/neuron_ids
+  -> chronological split
+  -> train_sac_from_arrays(train_features, train_light)
+  -> PCA/state/replay/training inside train_sac.py
+  -> project all features with train PCA
+  -> predict validation frames
+```
 
-`sac.mainline_replay` 默认从训练目录的 `config.json` 读取 `signal_source`；老模型没有该字段时回退到 `sac/config.py` 的 `DEFAULT_SIGNAL_SOURCE`。默认 `--channel-index 0`，因此在线/回放消息的 `fluorescence[:, 0]` 应该放训练使用的信号源；如果真实在线消息列顺序不同，可以显式传 `--channel-index`。
+### Closed-Loop Real
 
-你当前已具备对接所需代码参考：
-- 接收在线帧与显示：`CBMI-pipeline-python-main/closeloop/online_show_data.py`
-- 发送 LabJack 协议：`CBMI-pipeline-python-main/closeloop/send_labjack_protocol.py`
-- 回放 ZMQ 测试数据：`CBMI-pipeline-python-main/debug/replay_zmq_messages_with_drop.py`
-- 在线降噪类：`CBMI-pipeline-python-main/result_analyze/filter.py` 中 `OnlineMedianSGDenoiser`
+```text
+H5 -> features/light -> train SAC -> save/load policy artifacts
+external microscope ZMQ -> OnlineFeatureProjector -> ensemble action -> guard -> optional LabJack
+```
 
-## 常见问题
+### Closed-Loop Dummy
 
-1. `TypeError: unsupported operand type(s) for |`  
-说明 Python 版本过低，请升级到 3.10+。
+```text
+H5 -> features/light -> train SAC
+H5-derived fake ZMQ messages -> local PUB/SUB -> OnlineFeatureProjector -> ensemble action -> optional LabJack
+```
 
-2. 找不到输入 H5 文件  
-确认路径是否在 `data/Raw Data/...`，并检查命令中的 `--h5_path`。
+## Module Ownership
 
-3. CUDA 不可用  
-可先使用 `--device cpu` 验证流程。
+- `sac/h5_to_feature.py`
+  Shared H5 feature loading and small helpers. Its primary output is `H5FrameData(features, light, frame_times, neuron_ids, coverage, light_intervals, meta)`. It intentionally stops before fitting PCA because PCA/state generation depends on the train split.
 
-## 开发约定
+- `sac/mainline_replay.py`
+  Offline split-mode model testing. Keep it H5-only.
 
-- `data/`、`outputs/`、模型权重与大文件默认通过 `.gitignore` 忽略。
-- 建议通过模块方式运行：
-  - `python -m sac.train_sac`
-  - `python -m sac.naive_policy_baseline`
+- `sac/zmq_closed_loop.py`
+  Hardware-facing closed-loop workflow. Keep real/dummy behavior stable and be cautious with LabJack changes.
 
+- `sac/train_sac.py`
+  Core SAC training. It fits PCA, builds stacked states, builds replay, trains the vectorized SAC ensemble, and writes artifacts.
+
+- `sac/data_utils.py`
+  PCA/state/replay utilities plus `OnlineFeatureProjector` for online ZMQ frames.
+
+- `sac/h5_to_zmq.py`
+  Utility for H5-derived fake ZMQ messages and optional publishing. Use it for dummy mode or ZMQ testing, not for normal training.
+
+- `sac/naive_baseline.py`
+  Rule-based comparison baseline. Some paths still use H5-derived fake ZMQ helpers.
+
+## Important Parameters
+
+- `signal_source`
+  H5 table family used as the canonical source for IDs/times: `green`, `red`, or `ratio`.
+
+- `channel_index`
+  Column inside ZMQ-style message `fluorescence[:, channel_index]`. In H5-direct loading, it selects the corresponding source from `output_channel_sources`.
+
+- `output_channel_sources`
+  Usually `"red,green,ratio"`, so `channel_index=1` selects `green`.
+
+- `pca_dim` and `stack_frames`
+  State dimension is `pca_dim * stack_frames`. Current defaults in `TrainConfig` are 10 and 3, so state dim is 30.
+
+- `fill_missing`
+  Missing-value policy is shared with the old H5-to-ZMQ-like path through `h5_to_zmq.apply_fill_policy()`. Keep this consistent when comparing runs.
+
+## Output Artifacts
+
+Typical run directory contains:
+
+- `config.json`
+- `dataset_stats.json`
+- `pseudo_reward_reference.json`
+- `target_state.npy`
+- `pca_components.npy`
+- `pca_mean.npy`
+- `checkpoints/agent_XX.pt`
+- `best_checkpoints.json`
+- `train_log.jsonl`
+- `agent_stop_summary.json`
+- `ensemble_summary.json`
+- mainline-only validation CSV/HTML summaries when using `run_mainline_split()`
+
+## Development Rules
+
+- Keep `mainline_replay.py` and `zmq_closed_loop.py` separate.
+- Do not make `zmq_closed_loop.py` depend on high-level mainline workflows.
+- Do not put argparse/click parsing inside core business logic.
+- Core functions should accept plain parameters and stay importable.
+- Use `python -m module.path` for module entry points.
+- Read relevant files before making changes; keep edits minimal around hardware-facing code.
+- Do not enable LabJack output by default in test commands.
