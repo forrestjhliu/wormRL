@@ -1,0 +1,103 @@
+\chapter{实验设计与结果分析}
+
+\section{评价原则}
+
+本章只保留能够直接支撑系统有效性的实验结果。离线实验用于筛选可部署策略，不能证明真实闭环因果效应；闭环记录用于检验刺激后神经状态是否向目标状态移动，但受单条记录、个体差异和刺激历史影响。
+
+对一次刺激事件，记刺激前窗口到目标状态的平均距离为$d_{\mathrm{pre}}$，刺激后窗口到目标状态的平均距离为$d_{\mathrm{post}}$，事件改进量定义为
+\begin{equation}
+    \Delta = d_{\mathrm{pre}} - d_{\mathrm{post}} .
+\end{equation}
+因此$\Delta>0$表示刺激后状态更接近目标。本文同时报告平均改进量$\bar{\Delta}$和正向事件比例$R^{+}=\Pr(\Delta>0)$。由于连续帧和同一条虫内事件并不独立，事件级结果只作为每条记录内部的效应估计，不作为跨个体统计显著性结论。
+
+\section{离线策略筛选}
+
+
+
+\section{AVA候选对齐结果}
+
+在将AVA作为标量目标前，需要确认每条记录中用于分析的AVA编号是否有合理依据。本文对三条带有参考AVA编号的记录运行第2章描述的AVA候选对齐程序。程序输出首选候选对、用于计算响应改进量的有效刺激事件数，以及坐标来源。当前版本直接使用首个完整空间坐标帧中的全体神经元位置，不再报告基于跨时间中位数位置的坐标质量控制比例。
+
+\begin{table}[htbp]
+    \centering
+    \caption{AVA候选对齐程序的验证结果}
+    \label{tab:ava-alignment}
+    \begin{tabular}{lccccc}
+        \hline
+        记录 & 参考\texttt{ava\_id} & 首选候选对 & 覆盖参考 & 有效事件数 & 坐标来源 \\
+        \hline
+        20260518-w4 & 10 & 22--15 & 否 & 169 & 首个完整帧 \\
+        20260519-w4 & 3 & 3--112 & 是 & 113 & 首个完整帧 \\
+        20260519-w5 & 1 & 22--1 & 是 & 81 & 首个完整帧 \\
+        \hline
+    \end{tabular}
+\end{table}
+
+表\ref{tab:ava-alignment}显示，该程序在条记录中均能生成候选AVA对；在两条20260519闭环记录中，首选候选对包含后续分析采用的参考AVA编号。20260518-w4中首选候选对未覆盖参考编号，说明当前规则不能替代人工解剖标注。该失败例也提示，强光响应神经元和AVA并不总是等价；即使坐标来自完整空间帧，也不能保证候选对必然是AVA。因此本文把该程序定位为候选生成和复核工具，而不是自动判定AVA身份的最终标准。
+
+\section{AVA标量读出的闭环分析}
+
+为避免只在PCA空间中解释结果，本文对20260519两条闭环记录进一步计算AVA标量距离。设$z_{\mathrm{AVA}}(t)$为AVA神经活动的标准化值，$z_{\mathrm{target}}$为该记录中选定的目标值，则
+\begin{equation}
+    d_{\mathrm{AVA}}(t)=\left|z_{\mathrm{AVA}}(t)-z_{\mathrm{target}}\right| .
+\end{equation}
+事件改进量仍按$\Delta_{\mathrm{AVA}}=d_{\mathrm{pre}}-d_{\mathrm{post}}$计算。
+
+\begin{table}[htbp]
+    \centering
+    \caption{20260519闭环记录的AVA事后分析}
+    \label{tab:ava-closed-loop}
+    \begin{tabular}{lcccccc}
+        \hline
+        记录 & 帧数 & 神经元数 & \texttt{ava\_id} & RL事件数 & $\bar{\Delta}_{\mathrm{AVA}}$ & $R^{+}$ \\
+        \hline
+        20260519-21 & 4073 & 120 & 3 & 42 & 0.3999 & 0.6905 \\
+        20260519-23 & 2013 & 121 & 1 & 51 & -0.0280 & 0.5098 \\
+        \hline
+    \end{tabular}
+\end{table}
+
+图\ref{fig:ava-event-improvement}进一步展示了两条20260519闭环记录中每次光刺激事件的AVA距离改进量。散点按实验阶段着色，虚线表示$\Delta_{\mathrm{AVA}}=0$，因此虚线上方事件表示刺激后AVA读出更接近目标。
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.92\textwidth]{wormrl/20260519_ava_event_improvement.pdf}
+    \caption{20260519闭环记录中逐光刺激事件的AVA距离改进量。每个点表示一次光刺激事件的$\Delta_i^{\mathrm{AVA}}$；图中同时标出RL测试阶段和Naive基线阶段的事件数、平均改进量和正向事件比例。}
+    \label{fig:ava-event-improvement}
+\end{figure}
+
+第一条记录中，RL阶段$\bar{\Delta}_{\mathrm{AVA}}=0.3999$，$R^{+}=0.6905$，说明多数刺激事件后AVA读出更接近目标。第二条记录中，RL阶段$\bar{\Delta}_{\mathrm{AVA}}=-0.0280$，$R^{+}=0.5098$，结果接近零效应。两条记录合在一起给出的结论是：当前系统已经能产生可分析的AVA闭环效应，但效应尚不稳定，不能写成跨个体可重复的控制结论。
+
+\section{AVA与主成分空间的关系}
+
+为了判断AVA读出是否只是孤立噪声，本文计算AVA神经元在全记录PCA空间中的相关性和loading占比。表\ref{tab:ava-pc-diagnostics}列出每条记录中与AVA最相关的若干主成分。
+
+\begin{table}[htbp]
+    \centering
+    \caption{AVA活动与主成分的关系}
+    \label{tab:ava-pc-diagnostics}
+    \begin{tabular}{lcccc}
+        \hline
+        记录 & \texttt{ava\_id} & 主成分 & AVA loading占比 & corr(AVA, PC score) \\
+        \hline
+        20260519-w4 & 3 & PC1 & 38.23\% & -0.793 \\
+        20260519-w4 & 3 & PC2 & 19.11\% & 0.533 \\
+        20260519-w4 & 3 & PC4 & 8.03\% & 0.185 \\
+        20260519-w5 & 1 & PC2 & 10.06\% & 0.711 \\
+        20260519-w5 & 1 & PC6 & 11.75\% & -0.328 \\
+        20260519-w5 & 1 & PC8 & 11.73\% & -0.290 \\
+        \hline
+    \end{tabular}
+\end{table}
+
+图\ref{fig:ava-pca-diagnostics}将表\ref{tab:ava-pc-diagnostics}中的数值关系可视化：柱形表示AVA在各主成分loading中的占比，折线表示主成分解释方差和AVA-PC绝对相关系数。该图用于判断AVA标量读出是否被全记录PCA空间保留。
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.92\textwidth]{wormrl/20260519_ava_pca_diagnostics.pdf}
+    \caption{20260519两条记录中AVA活动与全记录PCA空间的关系。蓝色柱形表示AVA loading占比，灰色折线表示主成分解释方差，红色折线表示AVA活动与对应PC score的绝对相关系数。}
+    \label{fig:ava-pca-diagnostics}
+\end{figure}
+
+结果显示，AVA活动确实投影到低维群体活动模式中：在w4记录中，AVA与PC1相关系数达到$-0.793$，loading占比为38.23\%；在w5记录中，AVA与PC2相关系数达到0.711。但主成分编号和符号在两条记录之间并不一致。这说明PCA空间可以作为压缩状态供策略使用，却不适合作为跨记录统一的生物解释对象；AVA标量读出更适合用于陈述神经生物学结果。
+

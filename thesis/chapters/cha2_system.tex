@@ -1,0 +1,230 @@
+\chapter{闭环控制系统}
+
+本文使用的线虫闭环光遗传学数据来自ASH和AWC相关转基因品系；对于ASH光激活实验，已有构件为\texttt{Psra-6::ChrimsonS169A::Lin44::EGFP}：\textit{sra-6}启动子将光敏蛋白表达限制在ASH感觉神经元中，ChrimsonS169A作为光激活元件，EGFP用于筛选和确认表达位置\cite{troemel1995divergent,klapoetke2014independent}。
+
+
+\section{系统总体架构}
+
+WormRL面向线虫闭环光遗传学实验，目标是在神经活动实时输入的条件下输出二值光刺激动作。系统由四个层次组成：数据读取层、状态构建层、强化学习训练层和闭环推理层。
+
+数据读取层负责从历史实验文件中解析神经活动、神经元ID、时间戳和光刺激区间。状态构建层负责完成缺失值处理、PCA降维和帧堆叠，并在AVA候选对齐等辅助流程中使用H5已有的平滑信号。强化学习训练层包括离线SAC集成训练和Naive规则基线。闭环推理层则通过ZMQ接收实时帧数据，完成在线特征投影，并输出是否施加光刺激的动作。
+
+图\ref{fig:wormrl-system-pipeline}概括了从CBMI成像处理到WormRL策略训练、闭环推理和效果分析的完整流程。
+
+\newpage
+
+\begin{figure}[htbp]
+    \centering
+    \small
+    \resizebox{\textwidth}{!}{%
+    \begin{tikzpicture}[
+        node distance=0.72cm and 0.58cm,
+        block/.style={
+            rectangle,
+            rounded corners=2pt,
+            draw=#1!70!black,
+            fill=#1!8,
+            very thick,
+            align=center,
+            text width=2.45cm,
+            minimum height=1.05cm,
+            inner sep=4pt
+        },
+        cbmi/.style={block=orange},
+        wormrl/.style={block=blue},
+        control/.style={block=green},
+        analysis/.style={block=gray},
+        arrow/.style={-{Latex[length=2.4mm]}, very thick},
+        route/.style={arrow, rounded corners=6pt},
+        dashedarrow/.style={-{Latex[length=2.4mm]}, very thick, dashed, rounded corners=6pt}
+    ]
+        \node[cbmi] (sample) at (0,0) {线虫实验端\\显微镜/激光器\\红光刺激};
+        \node[cbmi] (cbmi) at (3.25,0) {CBMI处理\\神经元追踪/ID\\荧光提取};
+        \node[cbmi] (stream) at (6.50,0) {统一数据流\\H5记录\\ZMQ流};
+
+        \node[wormrl] (state) at (6.50,-2.05) {状态构建\\通道选择/补缺\\降噪/PCA/帧堆叠};
+        \node[wormrl] (train) at (3.25,-4.05) {离线训练\\AVA对齐/目标\\SAC集成\\Naive基线};
+        \node[control] (infer) at (9.75,-4.05) {闭环推理\\策略概率\\安全门控};
+        \node[control] (labjack) at (13.00,-4.05) {LabJack输出\\二值光刺激\\作用回线虫};
+        \node[analysis] (analysis) at (6.50,-6.05) {日志与分析\\奖励\\逐事件改进量};
+
+        \draw[arrow] (sample) -- (cbmi);
+        \draw[arrow] (cbmi) -- (stream);
+        \draw[arrow] (stream) -- (state);
+        \draw[arrow] (state.south west) -- (train.north east);
+        \draw[arrow] (state.south east) -- (infer.north west);
+        \draw[arrow] (train) -- node[above, font=\scriptsize] {训练模型} (infer);
+        \draw[arrow] (infer) -- (labjack);
+        \draw[route] (labjack.east) -- ++(0.55,0)
+            |- ([yshift=0.78cm]sample.north) -- (sample.north);
+        \draw[arrow] (train.south east) -- (analysis.north west);
+        \draw[arrow] (infer.south west) -- (analysis.north east);
+        \draw[dashedarrow] (analysis.west) -- ++(-3.85,0)
+            |- node[pos=0.22, below, font=\scriptsize] {模型筛选} (train.west);
+    \end{tikzpicture}
+    }
+    \caption{WormRL闭环光遗传控制项目总体流程图}
+    \label{fig:wormrl-system-pipeline}
+\end{figure}
+
+
+在实际钙成像实验中，本文使用双通道荧光记录：
+\begin{itemize}
+    \item \textbf{绿色通道（Green）}：绿色通道主要来自GCaMP8f钙指示剂，对应GCaMP蛋白的荧光信号，反映神经活动强度\cite{zhang2023fast}；
+    \item \textbf{红色通道（Red）}：红色通道来自相对稳定的CyOFP蛋白信号，这是共表达的红色荧光蛋白，被选为相对稳定的内参信号\cite{chu2016non}；
+    \item \textbf{比率通道（Ratio）}：比率通道由绿色信号与红色信号归一化得到，用于减弱运动、光漂白和表达量差异造成的误差。
+\end{itemize}
+
+光遗传的红光刺激序列记录为二值信号：
+\begin{equation}
+    e_t =
+    \begin{cases}
+        1, & \text{第}t\text{帧处于光照期}, \\
+        0, & \text{其他}.
+    \end{cases}
+\end{equation}
+该信号可以从实验记录的光照区间转换得到。在强化学习框架中，$e_t$既可以作为离线训练数据中的记录动作$a_t^{\mathrm{rec}}$，也可以作为构造经验回放缓冲区的行为数据来源。
+
+\section{数据处理}
+
+\subsection{数据格式}
+
+本文使用的历史实验数据主要保存为\texttt{h5}格式。该文件包含不同信号通道的数据表，例如绿色通道、红色通道和比率通道。其中\texttt{source}可以为\texttt{green}、\texttt{red}或\texttt{ratio}。数据表中主要字段包括时间戳\texttt{time}、神经元编号\texttt{id}和荧光信号\texttt{all\_raw\_signals}。
+
+光刺激区间保存在：
+\begin{center}
+    \texttt{highlight\_data/light\_on\_interval\_in\_volume}
+\end{center}
+该字段记录每次光照的起止时间，系统据此生成前文定义的二值光刺激序列$e_t$。
+
+钙成像数据首先被整理为时间主序矩阵：
+\begin{equation}
+    \mathbf{F}\in\mathbb{R}^{T\times N},
+\end{equation}
+其中$T$为时间帧数，$N$为有效神经元数量。对于\texttt{h5}格式，系统先提取所有有效神经元ID和时间戳，再将每一条记录填入对应的时间和神经元列。无效ID、非有限值或缺失信号会被排除或暂时标记为NaN。
+
+默认训练信号源为绿色通道\texttt{green}。绿色通道对应GCaMP钙信号，能够反映神经活动强度。红色通道可作为参考通道，比率通道则可以部分抵消运动和表达量差异。系统保留三种通道选择，以便在不同实验条件下比较信号源对策略学习的影响。
+
+\subsection{缺失值处理与信号平滑}
+
+真实钙成像数据中常存在缺失值、离群点和短时噪声。WormRL采用两类处理方式。
+
+\textbf{缺失值处理。} 离线PCA训练前，若某个神经元在某些帧缺失，系统使用该神经元的列均值填充；若整列均值不可用，则填充为0。在线ZMQ推理中，系统根据神经元ID对齐实时帧和离线特征空间，对于实时帧缺失的离线神经元，支持\texttt{carry}、\texttt{mean}和\texttt{zero}三种填充策略。默认\texttt{carry}策略使用上一帧有效值；若上一帧也不可用，则退回到PCA均值。
+
+\textbf{时间序列信号处理。} 当前SAC训练主线默认不额外启用Median滤波或Savitzky-Golay滤波\cite{savitzky1964smoothing}，而是直接使用H5中选定的信号字段构建PCA状态。系统仍保留可选滤波接口，用于后续诊断或对照实验；AVA候选对齐流程不使用训练阶段的额外滤波，而是读取H5中已有的\texttt{smoothed\_signals}字段作为候选识别输入。
+
+为检查预处理是否保留了记录中的主要群体活动结构，图\ref{fig:raw-smooth-waterfall}给出同一条闭环记录在原始绿色通道和H5平滑绿色通道下的waterfall可视化。该图仅作为数据质量与预处理一致性的展示，不作为闭环控制效果的统计证据。
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.94\textwidth]{wormrl/20260519_21_raw_vs_smoothed_waterfall.pdf}
+    \caption{20260519-21记录中原始绿色通道与H5平滑绿色通道的waterfall对比。顶部红色条表示光刺激区间；两幅热图均以神经元荧光序列的稳健$z$-score显示，并按平滑信号峰值出现时间排序。}
+    \label{fig:raw-smooth-waterfall}
+\end{figure}
+
+\subsection{PCA降维与帧堆叠}
+
+由于每一帧神经活动包含多个神经元的荧光值，直接使用原始信号作为状态会导致维度较高且噪声较强。WormRL使用主成分分析（Principal Component Analysis, PCA）\cite{jolliffe2002principal}将单帧神经活动投影到低维空间：
+\begin{equation}
+    \mathbf{z}_t
+    =
+    (\mathbf{f}_t-\boldsymbol{\mu})\mathbf{W}^{\top},
+    \quad
+    \mathbf{W}\in\mathbb{R}^{D_{\mathrm{PCA}}\times N}.
+\end{equation}
+其中$\boldsymbol{\mu}$为训练集均值，$\mathbf{W}$为PCA主成分矩阵。当前SAC主线默认使用$D_{\mathrm{PCA}}=10$，也可以通过配置修改。
+
+神经活动具有明显时间依赖性，仅使用单帧状态会丢失短期动态信息。因此系统将连续$K$帧PCA表示拼接为状态向量：
+\begin{equation}
+    s_t =
+    \operatorname{vec}
+    ([\mathbf{z}_{t-K+1},\mathbf{z}_{t-K+2},\ldots,\mathbf{z}_{t}])
+    \in \mathbb{R}^{K D_{\mathrm{PCA}}}.
+\end{equation}
+帧堆叠长度$K$由采样率决定，默认表示约3秒历史窗口。固定记录回放在1 fps设置下对应$K=3$；自由运动线虫闭环数据流为5 fps，对应$K=15$。因此状态维度为$K D_{\mathrm{PCA}}$，具体数值随实验配置记录。前$K-1$帧由于历史不足，被标记为无效状态并从训练或评估中排除。
+
+\section{目标状态选择}
+
+强化学习奖励函数的设计极大决定了训练的收敛性与模型性能，而目标定义决定了奖励函数中“靠近”的含义。主线采用\texttt{ava}目标模式，将控制目标定义为AVA神经元活动的标量水平。
+
+设训练阶段AVA原始荧光序列为$x_{\mathrm{AVA}}(t)$，其训练集均值和标准差分别为$\mu_{\mathrm{AVA}}$和$\sigma_{\mathrm{AVA}}$，则
+\begin{equation}
+    z_{\mathrm{AVA}}(t)
+    =
+    \frac{x_{\mathrm{AVA}}(t)-\mu_{\mathrm{AVA}}}{\sigma_{\mathrm{AVA}}+10^{-8}}.
+\end{equation}
+本文将目标值定义为训练阶段AVA标准化活动的分位数：
+\begin{equation}
+    z^{\mathrm{target}}
+    =
+    Q_q\left(\{z_{\mathrm{AVA}}(t)\}_{t\in\mathcal{T}_{\mathrm{train}}}\right),
+\end{equation}
+其中$q$默认取$0.95$。该定义把闭环目标限定在单个可解释神经元的活动水平，使后续奖励和逐事件分析都围绕同一个AVA距离展开。
+
+\section{AVA候选对齐程序}
+
+AVA目标要求系统知道哪一个神经元编号对应AVA。在线推理阶段的ID对齐解决的是“实时帧神经元顺序如何映射到离线PCA空间”的问题；AVA候选对齐程序解决的是另一个问题：在一条H5记录中，如何根据神经活动和空间位置辅助确定AVAL/AVAR候选编号。该程序位于\texttt{alignment/ava}模块，输出结构化JSON和交互式三维点云HTML，供后续人工复核和闭环分析使用。
+
+程序输入包括绿色通道\texttt{smoothed\_signals}、光刺激区间和元数据中的三维坐标\texttt{cx,cy,cz}。为避免把训练阶段的额外滤波引入对齐判断，程序强制使用原始H5中的\texttt{smoothed\_signals}字段。对第$j$个神经元，先计算每次光刺激结束前后活动变化：
+\begin{equation}
+    I_j =
+    \frac{1}{|\mathcal{E}|}
+    \sum_{e\in\mathcal{E}}
+    \left[
+    \frac{1}{W_a}\sum_{t=e_{\mathrm{end}}+1}^{e_{\mathrm{end}}+W_a}x_j(t)
+    -
+    \frac{1}{W_b}\sum_{t=e_{\mathrm{end}}-W_b}^{e_{\mathrm{end}}-1}x_j(t)
+    \right],
+\end{equation}
+其中$\mathcal{E}$为可用光刺激事件集合，$W_b$和$W_a$分别为刺激结束前后窗口长度，默认与闭环分析窗口保持一致。$I_j>0$表示该神经元在光刺激结束后平均活动高于刺激结束前。程序选取$I_j$最大的正响应神经元作为候选集合，默认保留前15个。
+
+为直观展示光刺激响应筛选所依据的时间序列结构，图\ref{fig:selected-light-response-waterfall}给出了20260519-21记录中若干光响应最显著神经元的平滑绿色通道waterfall轨迹。该图用于说明候选响应的可视化依据，不替代后续的AVA身份复核。
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.94\textwidth]{wormrl/20260519_21_selected_light_response_waterfall.pdf}
+    \caption{20260519-21记录中光刺激响应最显著神经元的平滑绿色通道waterfall轨迹。灰色竖向区间表示光刺激时段；彩色曲线为按事件窗口响应强度筛选出的神经元活动轨迹。}
+    \label{fig:selected-light-response-waterfall}
+\end{figure}
+
+空间信息用于把单神经元响应候选进一步组合为成对候选。我们先寻找第一个所有神经元三维坐标均为有限值的完整帧$f_0$，并直接使用该帧中全体神经元的位置$\mathbf{c}^{(f_0)}_j$。
+
+在候选神经元坐标上，程序使用K-means将候选划分为空间簇，并只在同一簇内构造成对候选。对候选对$(j,k)$，定义空间评分
+\begin{equation}
+    S(j,k)
+    =
+    \frac{|c^{(f_0)}_{j,z}-c^{(f_0)}_{k,z}|}
+    {\left\|\mathbf{c}^{(f_0)}_{j,xy}-\mathbf{c}^{(f_0)}_{k,xy}\right\|_2+\epsilon}.
+\end{equation}
+该评分优先选择平面位置接近而深度方向可区分的神经元对。程序按$S(j,k)$和平均响应改进量排序，保留互不重叠的候选对；最终首选AVA候选对从这些候选中按平均响应改进量选出。
+
+需要强调的是，该程序不是全自动解剖标注器。它把“光刺激相关响应”和“三维位置关系”合并为候选生成规则，并通过HTML点云把所有神经元、正响应神经元、候选对和已有参考AVA编号同时显示出来。最终AVA编号仍需要结合记录元数据、人工复核和后续闭环分析共同判断。
+
+
+\section{虚拟ZMQ数据流}
+
+为在没有真实显微镜实时数据流的情况下测试闭环系统，WormRL实现了从H5文件生成虚拟ZMQ消息的工具。每条消息包含必须的内容：
+当前体积或帧名称、
+帧索引、
+帧时间、当前帧神经元ID数组；以及红色、绿色和比率信号。
+
+
+虚拟ZMQ数据流有两个用途。第一，它可以将历史H5文件转化为与真实在线系统一致的消息格式，从而复现在线处理流程。第二，它可以在dummy模式中按约30 Hz频率发布消息，用于测试ZMQ订阅、在线状态构建和模型推理逻辑。除固定记录回放外，系统也已经接入自由运动线虫的闭环数据流；该场景下实时帧率为5 fps，WormRL沿用同一ZMQ接口接收神经元ID、空间位置和荧光读数，并按5 fps配置构建约3秒历史状态。
+
+\section{闭环推理与动作输出}
+
+在线推理时，系统将每帧ZMQ消息转换为状态$s_t$，再由训练好的策略输出动作。对于SAC集成模型，系统取各agent输出动作1概率的平均值：
+\begin{equation}
+    \bar{p}(a=1|s_t)
+    =
+    \frac{1}{N_{\mathrm{agents}}}
+    \sum_{i=1}^{N_{\mathrm{agents}}}p_i(a=1|s_t).
+\end{equation}
+若$\bar{p}(a=1|s_t)$超过阈值，则输出光刺激动作：
+\begin{equation}
+    a_t =
+    \mathbb{1}\left[\bar{p}(a=1|s_t)\geq \eta \right],
+\end{equation}
+默认阈值$\eta=0.5$。
+
+在真实部署模式中，动作1可以进一步触发LabJack输出光刺激指令。

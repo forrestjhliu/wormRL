@@ -1,0 +1,19 @@
+% !TeX root = ../main.tex
+
+\ustcsetup{
+  keywords  = {闭环控制；强化学习；神经元对齐；AVA；自由运动线虫},
+  keywords* = {Closed-loop Control; Reinforcement Learning; Neuron Alignment; AVA; Freely Moving C. elegans},
+}
+
+\begin{abstract}
+秀丽隐杆线虫具有小规模、可观测且可遗传操控的神经系统，是研究闭环神经调控的合适原型动物。本文围绕线虫神经活动的闭环光遗传控制，设计并实现了一套基于强化学习的WormRL原型系统。系统从H5神经活动记录和实时ZMQ数据流构建状态表示，采用PCA降维和短时历史堆叠描述神经状态，并使用离线离散Soft Actor-Critic集成模型训练二值光刺激策略。在线阶段，系统根据实时神经状态输出刺激动作，从而连接数据预处理、策略训练、闭环推理和结果分析。
+
+本文将当前主线任务限定为围绕AVA神经元状态的标量控制问题，使用AVA距离改进量作为奖励和闭环效果分析指标，并实现了结合刺激响应、空间位置和人工复核的AVA候选对齐流程。基于固定记录和自由运动线虫数据，本文完成了离线策略筛选、AVA候选验证、闭环推理和事后分析。结果表明，系统能够贯通从神经数据到实时刺激决策的完整闭环流程，并在部分记录中观察到刺激后AVA距离改善；但跨个体效果仍不稳定，现有结果更适合作为闭环强化学习接口和实验流程的验证。
+本文的主要贡献在于：构建了面向线虫神经活动的强化学习闭环控制软件框架；实现了以AVA为核心读出的神经元候选对齐和闭环评价流程；完成了固定记录与自由运动线虫场景下的实时闭环控制接口验证；并通过对比实验明确了当前系统的有效范围和局限性。该工作为后续在更长时间尺度、更稳定识别条件和更丰富行为读出下开展线虫神经状态调控实验提供了基础。
+\end{abstract}
+
+\begin{abstract*}
+*C. elegans* provides a compact and optically accessible nervous system for studying closed-loop neural modulation. This thesis designs and implements WormRL, a reinforcement-learning-based prototype system for closed-loop optogenetic control of worm neural activity. The system constructs neural states from H5 recordings and real-time ZMQ streams, applies PCA-based low-dimensional representation and short-history stacking, trains binary stimulation policies with an offline discrete Soft Actor-Critic ensemble, and performs online inference to output stimulation actions.
+
+The current task is formulated as a scalar control problem centered on AVA neural activity. The same AVA-distance improvement metric is used for reward construction and closed-loop analysis, and an AVA candidate alignment workflow is implemented using stimulation response, spatial information, and manual review. Experiments on fixed recordings and freely moving worm streams cover offline policy selection, AVA candidate validation, closed-loop inference, and post hoc analysis. The results show that the system can connect preprocessing, policy training, real-time inference, and AVA-centered analysis, with improved AVA distance observed in some recordings. However, the effect varies across animals, so the present work should be interpreted as validation of a closed-loop reinforcement-learning interface and workflow rather than final evidence of stable neural-state control.
+\end{abstract*}

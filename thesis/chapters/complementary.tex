@@ -1,0 +1,33 @@
+% !TeX root = ../main.tex
+
+\chapter{补充材料}
+
+
+\section{源代码}
+
+GitHub开源。开源地址为\href{https://github.com/forrestjhliu/wormRL}{https://github.com/forrestjhliu/wormRL}.
+
+\section{早期目标定义实验}
+
+本文早期闭环分析曾比较两种工程性目标定义：\texttt{mean\_last}使用记录末段平均PCA状态作为目标，\texttt{post\_light\_mean}使用训练阶段光刺激后的平均PCA状态作为目标。两者在同一批20260430记录上的事件改进量不同，结果见表\ref{tab:appendix-target-definition}。
+
+\begin{table}[htbp]
+    \centering
+    \caption{早期目标定义对事件改进量的影响}
+    \label{tab:appendix-target-definition}
+    \begin{tabular}{llccc}
+        \hline
+        目标定义 & 阶段 & 事件数 & $\bar{\Delta}$ & $R^{+}$ \\
+        \hline
+        \texttt{mean\_last} & 训练/固定刺激 & 10 & -64.11 & 0.200 \\
+        \texttt{mean\_last} & RL测试 & 48 & -25.11 & 0.271 \\
+        \texttt{post\_light\_mean} & 训练/固定刺激 & 10 & 7.84 & 0.500 \\
+        \texttt{post\_light\_mean} & RL测试 & 48 & 8.34 & 0.583 \\
+        \hline
+    \end{tabular}
+\end{table}
+
+该实验可以说明目标定义会强烈影响离线和事后分析结果，但不适合作为本文正文主线。问题在于，\texttt{post\_light\_mean}把历史刺激后的平均状态定义为目标，又用刺激后状态是否靠近该目标来评价策略效果。换言之，同一套刺激分布既参与定义“理想状态”，又参与评价“刺激是否有效”，相当于让刺激响应同时充当运动员和裁判。只要训练阶段的光强、持续时间、频率或采样策略改变，这个目标本身就会漂移，因此它不能作为稳定的神经生物学目标。
+
+基于上述原因，本文正文不再使用该目标定义作为主要结果，而是将主线收缩到AVA标量读出：奖励、闭环分析和神经解释都围绕同一个可复核的神经元候选展开。早期目标实验仅作为工程验证和方法局限的补充材料保留。
+

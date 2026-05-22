@@ -1,0 +1,4 @@
+interface:
+  display_name: "Grill Me"
+  short_description: "Interrogate plans until decisions are clear"
+  default_prompt: "Use -me to pressure-test this plan until decisions and tradeoffs are clear."
