@@ -12,25 +12,7 @@
 
 \section{离线策略筛选}
 
-离线SAC实验采用时间顺序切分：前70\%帧用于训练，后30\%帧用于验证。验证段中真实刺激帧比例很低，因此动作匹配F1只作为辅助指标；主要依据Soft Lift、Hard Lift和预测刺激比例判断策略是否值得进入闭环复验。
 
-\begin{table}[htbp]
-    \centering
-    \caption{离线策略筛选结果}
-    \label{tab:offline-selection}
-    \begin{tabular}{lccccc}
-        \hline
-        实验设置 & 关键配置 & Soft Lift & Hard Lift & F1 & 预测刺激比例 \\
-        \hline
-        主线回放 & ens=4, updates=4000 & 0.8815 & 1.1437 & 0.0909 & 13.96\% \\
-        主线回放 & ens=8, updates=4000 & 0.6542 & 0.8240 & 0.1391 & 8.32\% \\
-        单因素消融 & PCA=4, $\lambda=4$ & 5.1784 & 7.4342 & 0.0837 & 53.78\% \\
-        单因素消融 & PCA=6, $\lambda=6$ & 3.0218 & 4.5343 & 0.1023 & 43.24\% \\
-        \hline
-    \end{tabular}
-\end{table}
-
-表\ref{tab:offline-selection}说明两个事实。第一，离线奖励能够区分不同策略配置，例如主线回放中ens=4、updates=4000取得最高Soft Lift，而ens=8、updates=4000取得更高F1和更低预测刺激比例。第二，离线指标对状态维度和动作惩罚非常敏感；在20260507单因素消融中，PCA=4取得更高Lift，但预测刺激比例超过50\%，而$\lambda=6$更保守。由此可见，离线实验的作用是缩小部署范围，而不是直接给出最终生物结论。
 
 \section{AVA候选对齐结果}
 
@@ -51,7 +33,7 @@
     \end{tabular}
 \end{table}
 
-表\ref{tab:ava-alignment}显示，该程序在三条记录中均能生成候选AVA对；在两条20260519闭环记录中，首选候选对包含后续分析采用的参考AVA编号。20260518-w4中首选候选对未覆盖参考编号，说明当前规则不能替代人工解剖标注。该失败例也提示，强光响应神经元和AVA并不总是等价；即使坐标来自完整空间帧，也不能保证候选对必然是AVA。因此本文把该程序定位为候选生成和复核工具，而不是自动判定AVA身份的最终标准。
+表\ref{tab:ava-alignment}显示，该程序在条记录中均能生成候选AVA对；在两条20260519闭环记录中，首选候选对包含后续分析采用的参考AVA编号。20260518-w4中首选候选对未覆盖参考编号，说明当前规则不能替代人工解剖标注。该失败例也提示，强光响应神经元和AVA并不总是等价；即使坐标来自完整空间帧，也不能保证候选对必然是AVA。因此本文把该程序定位为候选生成和复核工具，而不是自动判定AVA身份的最终标准。
 
 \section{AVA标量读出的闭环分析}
 
@@ -74,6 +56,15 @@
         \hline
     \end{tabular}
 \end{table}
+
+图\ref{fig:ava-event-improvement}进一步展示了两条20260519闭环记录中每次光刺激事件的AVA距离改进量。散点按实验阶段着色，虚线表示$\Delta_{\mathrm{AVA}}=0$，因此虚线上方事件表示刺激后AVA读出更接近目标。
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.92\textwidth]{wormrl/20260519_ava_event_improvement.pdf}
+    \caption{20260519闭环记录中逐光刺激事件的AVA距离改进量。每个点表示一次光刺激事件的$\Delta_i^{\mathrm{AVA}}$；图中同时标出RL测试阶段和Naive基线阶段的事件数、平均改进量和正向事件比例。}
+    \label{fig:ava-event-improvement}
+\end{figure}
 
 第一条记录中，RL阶段$\bar{\Delta}_{\mathrm{AVA}}=0.3999$，$R^{+}=0.6905$，说明多数刺激事件后AVA读出更接近目标。第二条记录中，RL阶段$\bar{\Delta}_{\mathrm{AVA}}=-0.0280$，$R^{+}=0.5098$，结果接近零效应。两条记录合在一起给出的结论是：当前系统已经能产生可分析的AVA闭环效应，但效应尚不稳定，不能写成跨个体可重复的控制结论。
 
@@ -98,6 +89,15 @@
         \hline
     \end{tabular}
 \end{table}
+
+图\ref{fig:ava-pca-diagnostics}将表\ref{tab:ava-pc-diagnostics}中的数值关系可视化：柱形表示AVA在各主成分loading中的占比，折线表示主成分解释方差和AVA-PC绝对相关系数。该图用于判断AVA标量读出是否被全记录PCA空间保留。
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.92\textwidth]{wormrl/20260519_ava_pca_diagnostics.pdf}
+    \caption{20260519两条记录中AVA活动与全记录PCA空间的关系。蓝色柱形表示AVA loading占比，灰色折线表示主成分解释方差，红色折线表示AVA活动与对应PC score的绝对相关系数。}
+    \label{fig:ava-pca-diagnostics}
+\end{figure}
 
 结果显示，AVA活动确实投影到低维群体活动模式中：在w4记录中，AVA与PC1相关系数达到$-0.793$，loading占比为38.23\%；在w5记录中，AVA与PC2相关系数达到0.711。但主成分编号和符号在两条记录之间并不一致。这说明PCA空间可以作为压缩状态供策略使用，却不适合作为跨记录统一的生物解释对象；AVA标量读出更适合用于陈述神经生物学结果。
 

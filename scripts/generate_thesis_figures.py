@@ -4,14 +4,13 @@ The script is intentionally self-contained so the figures under
 ``thesis/figures/wormrl`` can be regenerated from the H5 and JSON analysis
 artifacts without manually exporting from interactive HTML.
 
-By default the Matplotlib style requests LaTeX text rendering. If the local
-machine has no LaTeX executable, the first render attempt fails and the script
-falls back to Matplotlib mathtext unless ``--strict-usetex`` is supplied.
+The script uses Matplotlib's built-in STIX mathtext so it can run on machines
+without a LaTeX executable. Each figure is written as a PNG preview plus a PDF
+version for manuscript inclusion.
 """
 
 from __future__ import annotations
 
-import argparse
 import json
 import os
 from pathlib import Path
@@ -60,15 +59,14 @@ PHASE_COLORS = {
 }
 
 
-def configure_matplotlib(usetex: bool) -> None:
+def configure_matplotlib() -> None:
     """Apply global publication-style Matplotlib settings."""
 
     plt.rcParams.update(
         {
-            "text.usetex": bool(usetex),
-            "font.family": "serif",
-            "font.serif": ["Computer Modern Roman", "Times New Roman", "DejaVu Serif"],
-            "mathtext.fontset": "cm",
+            "text.usetex": False,
+            "font.family": "STIXGeneral",
+            "mathtext.fontset": "stix",
             "axes.titlesize": 14,
             "axes.labelsize": 12,
             "xtick.labelsize": 10,
@@ -88,8 +86,6 @@ def configure_matplotlib(usetex: bool) -> None:
             "ps.fonttype": 42,
         }
     )
-    if usetex:
-        plt.rcParams["text.latex.preamble"] = r"\usepackage{amsmath}"
 
 
 def style_axis(ax: plt.Axes, *, grid: bool = False, minor: bool = True) -> None:
@@ -217,6 +213,8 @@ def percent_label(text: str) -> str:
 def save_figure(fig: plt.Figure, output_path: Path, *, rect: list[float] | None = None) -> None:
     plt.tight_layout(rect=rect, pad=0.45)
     fig.savefig(output_path, dpi=300, bbox_inches="tight")
+    if output_path.suffix.lower() != ".pdf":
+        fig.savefig(output_path.with_suffix(".pdf"), format="pdf", dpi=300, bbox_inches="tight")
     plt.close(fig)
 
 
@@ -510,30 +508,15 @@ def generate_all() -> list[Path]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--strict-usetex",
-        action="store_true",
-        help="Fail instead of falling back when the local LaTeX toolchain is unavailable.",
-    )
-    args = parser.parse_args()
+    configure_matplotlib()
+    outputs = generate_all()
 
-    configure_matplotlib(usetex=True)
-    try:
-        outputs = generate_all()
-        mode = "usetex"
-    except Exception as exc:
-        if args.strict_usetex:
-            raise
-        print(f"WARNING: LaTeX rendering failed; regenerating with Matplotlib mathtext fallback. Error: {exc}")
-        plt.close("all")
-        configure_matplotlib(usetex=False)
-        outputs = generate_all()
-        mode = "mathtext fallback"
-
-    print(f"Generated {len(outputs)} figure(s) using {mode}:")
+    print("Generated figure(s) using STIX mathtext:")
     for path in outputs:
         print(f"  {path.relative_to(ROOT)} ({path.stat().st_size} bytes)")
+        pdf_path = path.with_suffix(".pdf")
+        if pdf_path.exists():
+            print(f"  {pdf_path.relative_to(ROOT)} ({pdf_path.stat().st_size} bytes)")
 
 
 if __name__ == "__main__":

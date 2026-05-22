@@ -89,11 +89,7 @@ WormRL面向线虫闭环光遗传学实验，目标是在神经活动实时输�
 
 \subsection{数据格式}
 
-本文使用的历史实验数据主要保存为\texttt{h5}格式。该文件包含不同信号通道的数据表，例如绿色通道、红色通道和比率通道。每个通道通常位于如下路径：
-\begin{center}
-    \texttt{dataframes/source/ori\_dataframe/table}
-\end{center}
-其中\texttt{source}可以为\texttt{green}、\texttt{red}或\texttt{ratio}。数据表中主要字段包括时间戳\texttt{time}、神经元编号\texttt{id}和荧光信号\texttt{all\_raw\_signals}。
+本文使用的历史实验数据主要保存为\texttt{h5}格式。该文件包含不同信号通道的数据表，例如绿色通道、红色通道和比率通道。其中\texttt{source}可以为\texttt{green}、\texttt{red}或\texttt{ratio}。数据表中主要字段包括时间戳\texttt{time}、神经元编号\texttt{id}和荧光信号\texttt{all\_raw\_signals}。
 
 光刺激区间保存在：
 \begin{center}
@@ -116,6 +112,15 @@ WormRL面向线虫闭环光遗传学实验，目标是在神经活动实时输�
 \textbf{缺失值处理。} 离线PCA训练前，若某个神经元在某些帧缺失，系统使用该神经元的列均值填充；若整列均值不可用，则填充为0。在线ZMQ推理中，系统根据神经元ID对齐实时帧和离线特征空间，对于实时帧缺失的离线神经元，支持\texttt{carry}、\texttt{mean}和\texttt{zero}三种填充策略。默认\texttt{carry}策略使用上一帧有效值；若上一帧也不可用，则退回到PCA均值。
 
 \textbf{时间序列信号处理。} 当前SAC训练主线默认不额外启用Median滤波或Savitzky-Golay滤波\cite{savitzky1964smoothing}，而是直接使用H5中选定的信号字段构建PCA状态。系统仍保留可选滤波接口，用于后续诊断或对照实验；AVA候选对齐流程不使用训练阶段的额外滤波，而是读取H5中已有的\texttt{smoothed\_signals}字段作为候选识别输入。
+
+为检查预处理是否保留了记录中的主要群体活动结构，图\ref{fig:raw-smooth-waterfall}给出同一条闭环记录在原始绿色通道和H5平滑绿色通道下的waterfall可视化。该图仅作为数据质量与预处理一致性的展示，不作为闭环控制效果的统计证据。
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.94\textwidth]{wormrl/20260519_21_raw_vs_smoothed_waterfall.pdf}
+    \caption{20260519-21记录中原始绿色通道与H5平滑绿色通道的waterfall对比。顶部红色条表示光刺激区间；两幅热图均以神经元荧光序列的稳健$z$-score显示，并按平滑信号峰值出现时间排序。}
+    \label{fig:raw-smooth-waterfall}
+\end{figure}
 
 \subsection{PCA降维与帧堆叠}
 
@@ -172,6 +177,15 @@ AVA目标要求系统知道哪一个神经元编号对应AVA。在线推理阶�
     \right],
 \end{equation}
 其中$\mathcal{E}$为可用光刺激事件集合，$W_b$和$W_a$分别为刺激结束前后窗口长度，默认与闭环分析窗口保持一致。$I_j>0$表示该神经元在光刺激结束后平均活动高于刺激结束前。程序选取$I_j$最大的正响应神经元作为候选集合，默认保留前15个。
+
+为直观展示光刺激响应筛选所依据的时间序列结构，图\ref{fig:selected-light-response-waterfall}给出了20260519-21记录中若干光响应最显著神经元的平滑绿色通道waterfall轨迹。该图用于说明候选响应的可视化依据，不替代后续的AVA身份复核。
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.94\textwidth]{wormrl/20260519_21_selected_light_response_waterfall.pdf}
+    \caption{20260519-21记录中光刺激响应最显著神经元的平滑绿色通道waterfall轨迹。灰色竖向区间表示光刺激时段；彩色曲线为按事件窗口响应强度筛选出的神经元活动轨迹。}
+    \label{fig:selected-light-response-waterfall}
+\end{figure}
 
 空间信息用于把单神经元响应候选进一步组合为成对候选。我们先寻找第一个所有神经元三维坐标均为有限值的完整帧$f_0$，并直接使用该帧中全体神经元的位置$\mathbf{c}^{(f_0)}_j$。
 

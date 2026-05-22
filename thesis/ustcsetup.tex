@@ -75,6 +75,12 @@
 % 配置图片的默认目录
 \graphicspath{{figures/}}
 
+% 插图版式：图题置于图下方并居中；图浮动体与正文之间保留约一行空白。
+\captionsetup[figure]{justification=centering,singlelinecheck=false}
+\setlength{\floatsep}{\baselineskip plus 2bp minus 2bp}
+\setlength{\textfloatsep}{\baselineskip plus 2bp minus 2bp}
+\setlength{\intextsep}{\baselineskip plus 2bp minus 2bp}
+
 % 数学命令
 \makeatletter
 \newcommand\dif{%  % 微分符号
