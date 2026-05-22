@@ -11,6 +11,8 @@ WormRL面向线虫闭环光遗传学实验，目标是在神经活动实时输�
 
 图\ref{fig:wormrl-system-pipeline}概括了从CBMI成像处理到WormRL策略训练、闭环推理和效果分析的完整流程。
 
+\newpage
+
 \begin{figure}[htbp]
     \centering
     \small
@@ -33,29 +35,32 @@ WormRL面向线虫闭环光遗传学实验，目标是在神经活动实时输�
         control/.style={block=green},
         analysis/.style={block=gray},
         arrow/.style={-{Latex[length=2.4mm]}, very thick},
-        dashedarrow/.style={-{Latex[length=2.4mm]}, very thick, dashed}
+        route/.style={arrow, rounded corners=6pt},
+        dashedarrow/.style={-{Latex[length=2.4mm]}, very thick, dashed, rounded corners=6pt}
     ]
-        \node[cbmi] (sample) {线虫实验端\\显微镜/激光器\\红光刺激};
-        \node[cbmi, right=of sample] (cbmi) {CBMI处理\\神经元追踪/ID\\荧光提取};
-        \node[cbmi, right=of cbmi] (stream) {统一数据流\\H5记录\\ZMQ流};
+        \node[cbmi] (sample) at (0,0) {线虫实验端\\显微镜/激光器\\红光刺激};
+        \node[cbmi] (cbmi) at (3.25,0) {CBMI处理\\神经元追踪/ID\\荧光提取};
+        \node[cbmi] (stream) at (6.50,0) {统一数据流\\H5记录\\ZMQ流};
 
-        \node[wormrl, below=1.00cm of stream] (state) {状态构建\\通道选择/补缺\\降噪/PCA/帧堆叠};
-        \node[wormrl, left=of state] (train) {离线训练\\AVA对齐/目标\\SAC集成\\Naive基线};
-        \node[control, right=of state] (infer) {闭环推理\\策略概率\\安全门控};
-        \node[control, right=of infer] (labjack) {LabJack输出\\二值光刺激\\作用回线虫};
-        \node[analysis, below=1.00cm of state] (analysis) {日志与分析\\奖励\\逐事件改进量};
+        \node[wormrl] (state) at (6.50,-2.05) {状态构建\\通道选择/补缺\\降噪/PCA/帧堆叠};
+        \node[wormrl] (train) at (3.25,-4.05) {离线训练\\AVA对齐/目标\\SAC集成\\Naive基线};
+        \node[control] (infer) at (9.75,-4.05) {闭环推理\\策略概率\\安全门控};
+        \node[control] (labjack) at (13.00,-4.05) {LabJack输出\\二值光刺激\\作用回线虫};
+        \node[analysis] (analysis) at (6.50,-6.05) {日志与分析\\奖励\\逐事件改进量};
 
         \draw[arrow] (sample) -- (cbmi);
         \draw[arrow] (cbmi) -- (stream);
         \draw[arrow] (stream) -- (state);
-        \draw[arrow] (state) -- (train);
-        \draw[arrow] (train) -- (infer);
-        \draw[arrow] (state) -- (infer);
+        \draw[arrow] (state.south west) -- (train.north east);
+        \draw[arrow] (state.south east) -- (infer.north west);
+        \draw[arrow] (train) -- node[above, font=\scriptsize] {训练模型} (infer);
         \draw[arrow] (infer) -- (labjack);
-        \draw[arrow] (labjack.north) to (sample.north);
-        \draw[arrow] (train) -- (analysis);
-        \draw[arrow] (infer) -- (analysis);
-        \draw[dashedarrow] (analysis) -| node[pos=0.25, below, font=\scriptsize] {模型筛选} (train);
+        \draw[route] (labjack.east) -- ++(0.55,0)
+            |- ([yshift=0.78cm]sample.north) -- (sample.north);
+        \draw[arrow] (train.south east) -- (analysis.north west);
+        \draw[arrow] (infer.south west) -- (analysis.north east);
+        \draw[dashedarrow] (analysis.west) -- ++(-3.85,0)
+            |- node[pos=0.22, below, font=\scriptsize] {模型筛选} (train.west);
     \end{tikzpicture}
     }
     \caption{WormRL闭环光遗传控制项目总体流程图}

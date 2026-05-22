@@ -58,10 +58,18 @@ except ImportError:
 class SavedPCA:
     """Minimal PCA-like object for project_states_with_pca()."""
 
-    def __init__(self, components: np.ndarray, mean: np.ndarray):
+    def __init__(
+        self,
+        components: np.ndarray,
+        mean: np.ndarray,
+        score_scale: Optional[np.ndarray] = None,
+    ):
         self.components_ = np.asarray(components, dtype=np.float32)
         self.mean_ = np.asarray(mean, dtype=np.float32).reshape(-1)
         self.n_components_ = int(self.components_.shape[0])
+        if score_scale is None:
+            score_scale = np.ones((self.n_components_,), dtype=np.float32)
+        self.score_scale_ = np.asarray(score_scale, dtype=np.float32).reshape(-1)
 
     def transform(self, x: np.ndarray) -> np.ndarray:
         x = np.asarray(x, dtype=np.float32)
@@ -137,12 +145,35 @@ def load_training_arrays(
 
     components = np.load(run_dir / "pca_components.npy").astype(np.float32)
     pca_mean = np.load(run_dir / "pca_mean.npy").astype(np.float32)
-    states = project_states_with_pca(ratio, SavedPCA(components, pca_mean), cfg.stack_frames)
+    score_scale_path = run_dir / "pca_score_scale.npy"
+    score_scale = np.load(score_scale_path).astype(np.float32) if score_scale_path.exists() else None
+
+    extra_frame_feature = None
+    target_stats_path = run_dir / "target_neuron_stats.json"
+    if target_stats_path.exists():
+        with target_stats_path.open("r", encoding="utf-8") as reader:
+            target_stats = json.load(reader)
+        required = ("target_neuron_col", "target_neuron_mean", "target_neuron_std")
+        if all(key in target_stats for key in required):
+            target_col = int(target_stats["target_neuron_col"])
+            target_mean = float(target_stats["target_neuron_mean"])
+            target_std = float(target_stats["target_neuron_std"])
+            if not math.isfinite(target_std) or target_std <= 1e-8:
+                target_std = 1.0
+            extra_frame_feature = ((ratio[:, target_col] - target_mean) / target_std).astype(np.float32)
+
+    states = project_states_with_pca(
+        ratio,
+        SavedPCA(components, pca_mean, score_scale),
+        cfg.stack_frames,
+        extra_frame_feature=extra_frame_feature,
+    )
     return states, actions.astype(np.float32), {
         "source": "h5",
         "h5_path": str(h5_path),
         "signal_source": cfg.signal_source,
         "denoise_enabled": bool(getattr(cfg, "denoise_enabled", False)),
+        "ava_extra_feature_reconstructed": extra_frame_feature is not None,
     }
 
 
