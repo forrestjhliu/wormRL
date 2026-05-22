@@ -70,7 +70,7 @@ class TrainConfig:
 
     reward_on_action_only: bool = True
     reward_clip: float = 5.0
-    action_penalty_lambda: float = 0.0
+    action_penalty_lambda: float = 0.3
 
     ensemble_n: int = 20
     eval_every: int = 500
