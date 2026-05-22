@@ -2,7 +2,6 @@
 
 本文使用的线虫闭环光遗传学数据来自ASH和AWC相关转基因品系；对于ASH光激活实验，已有构件为\texttt{Psra-6::ChrimsonS169A::Lin44::EGFP}：\textit{sra-6}启动子将光敏蛋白表达限制在ASH感觉神经元中，ChrimsonS169A作为光激活元件，EGFP用于筛选和确认表达位置\cite{troemel1995divergent,klapoetke2014independent}。
 
-成像端采用红色和绿色两个原始荧光通道，并由二者计算一个比率通道，即“2个原始通道 + 1个派生通道”。绿色通道主要来自GCaMP8f钙指示剂，反映神经活动相关的钙信号\cite{zhang2023fast}；红色通道来自相对稳定的CyOFP参考信号\cite{chu2016non}；比率通道由绿色信号与红色信号归一化得到，用于减弱运动、光漂白和表达量差异造成的共模误差。后续系统实现并不把品系名称硬编码进算法，而是把每一帧统一表示为神经元ID、三通道荧光矩阵和光刺激记录。
 
 \section{系统总体架构}
 
@@ -10,7 +9,7 @@ WormRL面向线虫闭环光遗传学实验，目标是在神经活动实时输�
 
 数据读取层负责从历史实验文件中解析神经活动、神经元ID、时间戳和光刺激区间。状态构建层负责完成信号降噪、缺失值处理、PCA降维和帧堆叠。强化学习训练层包括离线SAC集成训练和在线DQN训练。闭环推理层则通过ZMQ接收实时帧数据，完成在线特征投影，并输出是否施加光刺激的动作。
 
-图\ref{fig:wormrl-system-pipeline}概括了从CBMI成像处理到WormRL策略训练、闭环推理和效果分析的完整pipeline。
+图\ref{fig:wormrl-system-pipeline}概括了从CBMI成像处理到WormRL策略训练、闭环推理和效果分析的完整流程。
 
 \begin{figure}[htbp]
     \centering
@@ -36,12 +35,12 @@ WormRL面向线虫闭环光遗传学实验，目标是在神经活动实时输�
         arrow/.style={-{Latex[length=2.4mm]}, very thick},
         dashedarrow/.style={-{Latex[length=2.4mm]}, very thick, dashed}
     ]
-        \node[cbmi] (sample) {线虫实验端\\显微镜/相机\\红光刺激};
+        \node[cbmi] (sample) {线虫实验端\\显微镜/激光器\\红光刺激};
         \node[cbmi, right=of sample] (cbmi) {CBMI处理\\神经元追踪/ID\\荧光提取};
         \node[cbmi, right=of cbmi] (stream) {统一数据流\\H5记录\\或ZMQ帧};
 
         \node[wormrl, below=1.00cm of stream] (state) {WormRL状态构建\\通道选择/补缺\\降噪/PCA/帧堆叠};
-        \node[wormrl, left=of state] (train) {离线训练\\AVA目标/奖励\\SAC集成\\Naive基线};
+        \node[wormrl, left=of state] (train) {离线训练\\AVA对齐/目标\\SAC集成\\Naive基线};
         \node[control, right=of state] (infer) {闭环推理\\策略概率\\阈值判定\\安全门控};
         \node[control, right=of infer] (labjack) {LabJack输出\\二值光刺激\\作用回线虫};
         \node[analysis, below=1.00cm of state] (analysis) {日志与分析\\伪奖励/FQE\\逐事件改进量};
@@ -59,17 +58,16 @@ WormRL面向线虫闭环光遗传学实验，目标是在神经活动实时输�
         \draw[dashedarrow] (analysis) -| node[pos=0.25, below, font=\scriptsize] {模型筛选/实验复盘} (train);
     \end{tikzpicture}
     }
-    \caption{WormRL闭环光遗传控制项目总体pipeline。CBMI模块负责成像数据处理、神经元定位/追踪、荧光信号提取与实验端光刺激接口；WormRL在此基础上完成状态构建、离线策略训练、闭环推理和效果分析。}
+    \caption{WormRL闭环光遗传控制项目总体流程图}
     \label{fig:wormrl-system-pipeline}
 \end{figure}
 
-\section{生物技术基础}
 
-在实际钙成像实验中，我们使用双通道荧光记录：
+在实际钙成像实验中，本文使用双通道荧光记录：
 \begin{itemize}
-    \item \textbf{绿色通道（Green）}：GCaMP荧光信号，依赖钙离子浓度，反映神经活动强度；
-    \item \textbf{红色通道（Red）}：共表达的红色荧光蛋白，通常作为相对稳定的内参信号；
-    \item \textbf{比率通道（Ratio）}：绿色通道与红色通道的比值，可部分消除运动伪影、光漂白和表达水平差异等共模噪声。
+    \item \textbf{绿色通道（Green）}：绿色通道主要来自GCaMP8f钙指示剂，对应GCaMP蛋白的荧光信号，反映神经活动强度\cite{zhang2023fast}；
+    \item \textbf{红色通道（Red）}：红色通道来自相对稳定的CyOFP蛋白信号，这是共表达的红色荧光蛋白，被选为为相对稳定的内参信号\cite{chu2016non}；
+    \item \textbf{比率通道（Ratio）}：比率通道由绿色信号与红色信号归一化得到，用于减弱运动、光漂白和表达量差异造成的误差。
 \end{itemize}
 
 光遗传的红光刺激序列记录为二值信号：
@@ -152,6 +150,36 @@ WormRL面向线虫闭环光遗传学实验，目标是在神经活动实时输�
     Q_q\left(\{z_{\mathrm{AVA}}(t)\}_{t\in\mathcal{T}_{\mathrm{train}}}\right),
 \end{equation}
 其中$q$默认取$0.95$。该定义把目标从刺激条件下的群体平均状态改为单个可解释神经元的活动水平，使后续奖励和逐事件分析都围绕同一个AVA距离展开。旧的\texttt{post\_light\_mean}模式仅作为遗留数据分析脚本保留，不再用于新的训练和闭环分析。
+
+\section{AVA候选对齐程序}
+
+AVA目标要求系统知道哪一个神经元编号对应AVA。在线推理阶段的ID对齐解决的是“实时帧神经元顺序如何映射到离线PCA空间”的问题；AVA候选对齐程序解决的是另一个问题：在一条H5记录中，如何根据神经活动和空间位置辅助确定AVAL/AVAR候选编号。该程序位于\texttt{alignment/ava}模块，输出结构化JSON和交互式三维点云HTML，供后续人工复核和闭环分析使用。
+
+程序输入包括绿色通道\texttt{smoothed\_signals}、光刺激区间和元数据中的三维坐标\texttt{cx,cy,cz}。为避免把训练阶段的额外滤波引入对齐判断，程序强制使用原始H5中的\texttt{smoothed\_signals}字段。对第$j$个神经元，先计算每次光刺激结束前后活动变化：
+\begin{equation}
+    I_j =
+    \frac{1}{|\mathcal{E}|}
+    \sum_{e\in\mathcal{E}}
+    \left[
+    \frac{1}{W_a}\sum_{t=e_{\mathrm{end}}+1}^{e_{\mathrm{end}}+W_a}x_j(t)
+    -
+    \frac{1}{W_b}\sum_{t=e_{\mathrm{end}}-W_b}^{e_{\mathrm{end}}-1}x_j(t)
+    \right],
+\end{equation}
+其中$\mathcal{E}$为可用光刺激事件集合，$W_b$和$W_a$分别为刺激结束前后窗口长度，默认与闭环分析窗口保持一致。$I_j>0$表示该神经元在光刺激结束后平均活动高于刺激结束前。程序选取$I_j$最大的正响应神经元作为候选集合，默认保留前15个。
+
+空间信息用于把单神经元响应候选进一步组合为成对候选。对每个时间点，程序先减去该帧所有神经元坐标的群体中位数，以降低整团漂移对位置估计的影响；随后对时间取中位数，得到神经元$j$的中心化三维坐标$\bar{\mathbf{c}}_j$。程序还计算坐标质量控制指标，即中心化后坐标抖动与最近邻距离的比值，用于判断点云位置是否稳定。
+
+在候选神经元坐标上，程序使用K-means将候选划分为空间簇，并只在同一簇内构造成对候选。对候选对$(j,k)$，定义空间评分
+\begin{equation}
+    S(j,k)
+    =
+    \frac{|\bar{c}_{j,z}-\bar{c}_{k,z}|}
+    {\left\|\bar{\mathbf{c}}_{j,xy}-\bar{\mathbf{c}}_{k,xy}\right\|_2+\epsilon}.
+\end{equation}
+该评分优先选择平面位置接近而深度方向可区分的神经元对。程序按$S(j,k)$和平均响应改进量排序，保留互不重叠的候选对；最终首选AVA候选对从这些候选中按平均响应改进量选出。
+
+需要强调的是，该程序不是全自动解剖标注器。它把“光刺激相关响应”和“三维位置关系”合并为候选生成规则，并通过HTML点云把所有神经元、正响应神经元、候选对和已有参考AVA编号同时显示出来。最终AVA编号仍需要结合记录元数据、人工复核和后续闭环分析共同判断。
 
 
 \section{虚拟ZMQ数据流}

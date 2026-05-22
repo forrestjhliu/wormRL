@@ -8,7 +8,7 @@ import h5py
 import numpy as np
 
 from .config import SMOOTHED_SIGNAL_FIELD
-from .coordinates import summarize_centered_median_coordinates
+from .coordinates import summarize_first_complete_frame_coordinates
 
 
 DEFAULT_LIGHT_INTERVAL_KEY = "data_loader/highlight_data/light_on_interval_in_volume"
@@ -58,7 +58,7 @@ def load_alignment_h5_data(
     coordinate_keys: Sequence[str] = DEFAULT_COORDINATE_KEYS,
     require_smoothed_signal: bool = True,
 ) -> AlignmentH5Data:
-    """Load activity, light intervals, and reusable centered median coordinates from H5."""
+    """Load activity, light intervals, and first-complete-frame coordinates from H5."""
 
     if require_smoothed_signal and signal_field != SMOOTHED_SIGNAL_FIELD:
         raise ValueError(
@@ -87,7 +87,7 @@ def load_alignment_h5_data(
         )
         intervals = np.asarray(h5f[interval_key][:], dtype=np.float32)
         coordinate_arrays = [np.asarray(h5f[key][:], dtype=np.float32) for key in coord_keys]
-        coordinate_summary = summarize_centered_median_coordinates(
+        coordinate_summary = summarize_first_complete_frame_coordinates(
             coordinate_arrays,
             coordinate_keys=coord_keys,
             expected_neurons=neuron_ids.shape[0],

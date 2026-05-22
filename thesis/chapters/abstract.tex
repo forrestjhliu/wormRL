@@ -1,23 +1,23 @@
 % !TeX root = ../main.tex
 
 \ustcsetup{
-  keywords  = {闭环控制；强化学习；状态估计；线虫},
-  keywords* = {Closed-loop Control; Reinforcement Learning; State Estimation; C. elegans},
+  keywords  = {闭环控制；强化学习；神经元对齐；AVA；线虫},
+  keywords* = {Closed-loop Control; Reinforcement Learning; Neuron Alignment; AVA; C. elegans},
 }
 
 \begin{abstract}
 线虫神经活动的闭环调控要求系统能够根据实时观测到的神经状态自适应地选择干预动作。传统开环实验和固定规则策略难以充分利用高维时序信号中的动态信息。围绕这一问题，本文设计并实现了一套基于强化学习的线虫闭环控制框架，用于将历史观测和干预记录转化为可在线部署的决策策略。
 
-本文构建了从实验数据到强化学习状态空间的数据处理流程，包括时间对齐、缺失值处理、信号降噪、低维状态表示和短时历史堆叠；并基于目标状态定义奖励函数，将闭环干预建模为序列决策问题。系统实现了离线策略学习、集成推理、实时消息接收、在线特征对齐、动作推理和结果记录等模块，同时建立了覆盖训练稳定性、离线策略选择和闭环效果分析的评估流程。
+本文构建了从实验数据到强化学习状态空间的数据处理流程，包括时间对齐、缺失值处理、信号降噪、低维状态表示和短时历史堆叠；并基于AVA标量目标定义奖励函数，将闭环干预建模为序列决策问题。系统实现了离线策略学习、集成推理、实时消息接收、在线特征对齐、动作推理和结果记录等模块，并实现了结合刺激响应和三维空间坐标的AVA候选对齐程序，用于辅助确定AVAL/AVAR候选神经元。
 
-本文基于ASH、AWC品系线虫数据开展离线训练、消融分析和闭环验证，并从Pseudo Reward、RL Improvement和Cumulative Return等角度评价策略效果。结果表明，该框架能够连接数据处理、策略学习、在线推理和实验分析，为后续开展线虫自适应闭环控制实验提供可复现的工程基础和方法参考。
+本文基于ASH、AWC品系线虫数据开展离线训练、消融分析、AVA对齐验证和闭环结果分析，并从伪奖励、事件改进量和AVA-PCA关系等角度评价系统效果。结果表明，该框架能够连接数据处理、策略学习、在线推理和实验分析；AVA对齐程序能够在20260519两条闭环记录中给出包含参考AVA编号的候选对，但跨记录结果仍存在不稳定性。因此，本文结论定位为闭环控制原型系统和AVA分析流程的建立，而非稳定生物控制效应的最终证明。
 
 \end{abstract}
 
 \begin{abstract*}
 Closed-loop regulation of neural activity in \textit{C. elegans} requires a system to adapt intervention decisions according to real-time neural states. Conventional open-loop experiments and hand-crafted rules are limited in their ability to exploit high-dimensional temporal signals. To address this problem, this thesis designs and implements a reinforcement-learning-based closed-loop control framework for \textit{C. elegans}, aiming to transform historical observation-intervention records into deployable online decision policies.
 
-The framework builds a data-processing pipeline from experimental recordings to reinforcement learning states, including temporal alignment, missing-value handling, signal denoising, low-dimensional state representation, and short-history stacking. A reward function is defined based on a target state, formulating closed-loop intervention as a sequential decision-making problem. The system implements offline policy learning, ensemble inference, real-time message reception, online feature alignment, action inference, and result logging, together with an evaluation workflow for training stability, offline policy selection, and closed-loop effect analysis.
+The framework builds a data-processing pipeline from experimental recordings to reinforcement learning states, including temporal alignment, missing-value handling, signal denoising, low-dimensional state representation, and short-history stacking. A reward function is defined around a scalar AVA target, formulating closed-loop intervention as a sequential decision-making problem. The system implements offline policy learning, ensemble inference, real-time message reception, online feature alignment, action inference, and result logging. It also includes an AVA candidate-alignment module that combines light-response improvement with three-dimensional neuron coordinates to assist the identification of AVAL/AVAR candidates.
 
-Experiments are conducted on ASH and AWC strains of \textit{C. elegans}, including offline training, ablation analysis, and closed-loop validation. Policies are evaluated using pseudo reward, RL improvement, and cumulative return. The results show that the proposed framework connects data processing, policy learning, online inference, and experimental analysis, providing a reproducible engineering foundation and methodological reference for adaptive closed-loop control in \textit{C. elegans}.
+Experiments are conducted on ASH and AWC strains of \textit{C. elegans}, including offline training, ablation analysis, AVA-alignment validation, and closed-loop result analysis. Policies and recordings are evaluated using pseudo reward, event-level improvement, and AVA-PCA diagnostics. The results show that the framework connects data processing, policy learning, online inference, and experimental analysis. The AVA-alignment module returns candidate pairs containing the reference AVA ID in the two 20260519 closed-loop recordings, while the across-record result remains unstable. The contribution of this thesis is therefore a reproducible prototype and analysis workflow rather than a final claim of stable biological control.
 \end{abstract*}

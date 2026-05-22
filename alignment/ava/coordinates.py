@@ -13,13 +13,13 @@ class CoordinateSummary:
     metadata: dict[str, Any]
 
 
-def summarize_centered_median_coordinates(
+def summarize_first_complete_frame_coordinates(
     coord_arrays: Sequence[np.ndarray],
     *,
     coordinate_keys: Sequence[str],
     expected_neurons: int | None = None,
 ) -> CoordinateSummary:
-    """Summarize raw [neuron, frame] cx/cy/cz arrays as centered median coordinates."""
+    """Use the first frame with finite cx/cy/cz coordinates for every neuron."""
 
     arrays = [np.asarray(arr, dtype=np.float32) for arr in coord_arrays]
     keys = [str(key) for key in coordinate_keys]
@@ -48,13 +48,20 @@ def summarize_centered_median_coordinates(
 
     finite_ratios = [float(np.isfinite(arr).mean()) for arr in arrays]
     coords_nt3 = np.stack(arrays, axis=2).astype(np.float32)
-    frame_centers = nanmedian_no_warning(coords_nt3, axis=0, keepdims=True).astype(np.float32)
-    centered = (coords_nt3 - frame_centers).astype(np.float32)
-    coordinates = nanmedian_no_warning(centered, axis=1).astype(np.float32)
-    finite_rows = np.isfinite(coordinates).all(axis=1)
-    if not bool(finite_rows.all()):
-        bad = np.flatnonzero(~finite_rows).tolist()
-        raise ValueError(f"Non-finite centered median coordinates for neuron rows: {bad}")
+    complete_by_frame = np.isfinite(coords_nt3).all(axis=(0, 2))
+    complete_frames = np.flatnonzero(complete_by_frame)
+    if complete_frames.size == 0:
+        finite_counts = np.isfinite(coords_nt3).all(axis=2).sum(axis=0)
+        best_frame = int(np.argmax(finite_counts)) if finite_counts.size else None
+        best_count = int(finite_counts[best_frame]) if best_frame is not None else 0
+        raise ValueError(
+            "No complete coordinate frame found: every frame has at least one "
+            "non-finite neuron coordinate. "
+            f"Best frame={best_frame}, finite_neurons={best_count}/{row_count}."
+        )
+
+    selected_frame = int(complete_frames[0])
+    coordinates = coords_nt3[:, selected_frame, :].astype(np.float32, copy=True)
 
     return CoordinateSummary(
         coordinates=coordinates,
@@ -62,12 +69,19 @@ def summarize_centered_median_coordinates(
             "coordinate_keys": keys,
             "coordinate_shape": [list(arr.shape) for arr in arrays],
             "coordinate_finite_ratio": finite_ratios,
-            "coordinate_aggregation": "per_frame_centered_nanmedian_over_time",
-            "coordinate_centering": "subtract per-frame population median of cx/cy/cz",
+            "coordinate_aggregation": "first_complete_frame",
+            "coordinate_centering": "none",
+            "coordinate_selected_frame": selected_frame,
+            "coordinate_complete_frame_count": int(complete_frames.size),
+            "coordinate_frame_count": int(coords_nt3.shape[1]),
+            "coordinate_complete_frame_definition": (
+                "first frame where every neuron has finite cx/cy/cz coordinates"
+            ),
             "coordinate_qc": coordinate_qc(
                 raw_coordinates=coords_nt3,
-                centered_coordinates=centered,
                 aggregated_coordinates=coordinates,
+                selected_frame=selected_frame,
+                complete_by_frame=complete_by_frame,
             ),
             "coordinate_id_alignment": "metadata row order assumed to match signal neuron order",
         },
@@ -77,64 +91,31 @@ def summarize_centered_median_coordinates(
 def coordinate_qc(
     *,
     raw_coordinates: np.ndarray,
-    centered_coordinates: np.ndarray,
     aggregated_coordinates: np.ndarray,
+    selected_frame: int,
+    complete_by_frame: np.ndarray,
 ) -> dict[str, Any]:
     raw = np.asarray(raw_coordinates, dtype=np.float32)
-    centered = np.asarray(centered_coordinates, dtype=np.float32)
     aggregated = np.asarray(aggregated_coordinates, dtype=np.float32)
-    abs_std_xyz = robust_std(raw, axis=1)
-    centered_std_xyz = robust_std(centered, axis=1)
-    abs_jitter = rms_xyz(abs_std_xyz)
-    centered_jitter = rms_xyz(centered_std_xyz)
-    frame_centers = nanmedian_no_warning(raw, axis=0)
-    cloud_drift = rms_xyz(np.nanstd(frame_centers, axis=0))
+    frame_complete = np.asarray(complete_by_frame, dtype=bool).reshape(-1)
+    finite_neurons_per_frame = np.isfinite(raw).all(axis=2).sum(axis=0)
     nearest_neighbor = nearest_neighbor_distances(aggregated)
-    nn_median = finite_percentile(nearest_neighbor, 50)
-    centered_median = finite_percentile(centered_jitter, 50)
-    ratio = (
-        centered_median / nn_median
-        if centered_median is not None and nn_median is not None and nn_median > 0.0
-        else None
-    )
 
     return {
         "definition": (
-            "Coordinate quality control for using per-frame centered median coordinates. "
-            "Jitter is the per-neuron robust temporal coordinate variability; nearest-neighbor "
-            "distance is measured on the final aggregated coordinates."
+            "Coordinate quality control for using the first complete coordinate frame. "
+            "A complete frame has finite cx/cy/cz coordinates for every neuron."
         ),
-        "abs_jitter_rms_median": finite_percentile(abs_jitter, 50),
-        "abs_jitter_rms_p90": finite_percentile(abs_jitter, 90),
-        "abs_jitter_rms_p95": finite_percentile(abs_jitter, 95),
-        "centered_jitter_rms_median": centered_median,
-        "centered_jitter_rms_p90": finite_percentile(centered_jitter, 90),
-        "centered_jitter_rms_p95": finite_percentile(centered_jitter, 95),
-        "cloud_drift_rms": json_float(cloud_drift),
-        "nearest_neighbor_distance_median": nn_median,
+        "selected_frame": int(selected_frame),
+        "frame_count": int(raw.shape[1]),
+        "complete_frame_count": int(frame_complete.sum()),
+        "first_complete_frame": int(selected_frame),
+        "selected_frame_finite_neuron_count": int(finite_neurons_per_frame[int(selected_frame)]),
+        "total_neuron_count": int(raw.shape[0]),
+        "nearest_neighbor_distance_median": finite_percentile(nearest_neighbor, 50),
         "nearest_neighbor_distance_p10": finite_percentile(nearest_neighbor, 10),
-        "jitter_to_nearest_neighbor_median": json_float(ratio),
-        "status": coordinate_qc_status(ratio),
-        "status_thresholds": {
-            "stable_lt": 0.5,
-            "caution_lt": 0.8,
-            "coordinate_unstable_gte": 0.8,
-        },
+        "status": "ok",
     }
-
-
-def robust_std(x: np.ndarray, *, axis: int) -> np.ndarray:
-    arr = np.asarray(x, dtype=np.float32)
-    med = nanmedian_no_warning(arr, axis=axis, keepdims=True)
-    mad = nanmedian_no_warning(np.abs(arr - med), axis=axis)
-    robust = (1.4826 * mad).astype(np.float32)
-    std = np.nanstd(arr, axis=axis).astype(np.float32)
-    return np.where(np.isfinite(robust) & (robust > 1e-8), robust, std).astype(np.float32)
-
-
-def rms_xyz(x: np.ndarray) -> np.ndarray:
-    arr = np.asarray(x, dtype=np.float32)
-    return np.sqrt(np.nansum(arr * arr, axis=-1)).astype(np.float32)
 
 
 def nearest_neighbor_distances(coordinates: np.ndarray) -> np.ndarray:
@@ -164,16 +145,6 @@ def json_float(value: float | np.floating | None) -> float | None:
         return None
     out = float(value)
     return out if np.isfinite(out) else None
-
-
-def coordinate_qc_status(ratio: float | None) -> str:
-    if ratio is None or not np.isfinite(float(ratio)):
-        return "insufficient_data"
-    if ratio < 0.5:
-        return "stable"
-    if ratio < 0.8:
-        return "caution"
-    return "coordinate_unstable"
 
 
 def nanmedian_no_warning(x: np.ndarray, *, axis: int, keepdims: bool = False) -> np.ndarray:

@@ -32,7 +32,7 @@ def build_ava_point_cloud_figure(
     result: AvaIdentificationResult | None = None,
     config: AvaIdentificationConfig | None = None,
     reference_ava_ids: Iterable[int] | None = None,
-    coordinate_mode: str = "centered_median",
+    coordinate_mode: str = "first_complete_frame",
     selected_timepoint: int | None = None,
     title: str | None = None,
 ) -> go.Figure:
@@ -155,7 +155,7 @@ def write_ava_point_cloud_html(
     result: AvaIdentificationResult | None = None,
     config: AvaIdentificationConfig | None = None,
     reference_ava_ids: Iterable[int] | None = None,
-    coordinate_mode: str = "centered_median",
+    coordinate_mode: str = "first_complete_frame",
     selected_timepoint: int | None = None,
     include_plotlyjs: bool | str = True,
 ) -> Path:
@@ -184,7 +184,7 @@ def write_pca_log_point_cloud_htmls(
     *,
     output_dir: str | Path = DEFAULT_ALIGNMENT_OUTPUT_DIR,
     config: AvaIdentificationConfig | None = None,
-    coordinate_mode: str = "centered_median",
+    coordinate_mode: str = "first_complete_frame",
     selected_timepoint: int | None = None,
     include_plotlyjs: bool | str = True,
 ) -> list[Path]:
@@ -215,7 +215,7 @@ def write_pca_log_alignment_outputs(
     *,
     output_dir: str | Path = DEFAULT_ALIGNMENT_OUTPUT_DIR,
     config: AvaIdentificationConfig | None = None,
-    coordinate_mode: str = "centered_median",
+    coordinate_mode: str = "first_complete_frame",
     selected_timepoint: int | None = None,
     include_plotlyjs: bool | str = True,
 ) -> list[dict[str, Path]]:
@@ -248,7 +248,7 @@ def write_ava_alignment_outputs(
     case_name: str | None = None,
     config: AvaIdentificationConfig | None = None,
     reference_ava_ids: Iterable[int] | None = None,
-    coordinate_mode: str = "centered_median",
+    coordinate_mode: str = "first_complete_frame",
     selected_timepoint: int | None = None,
     include_plotlyjs: bool | str = True,
 ) -> dict[str, Path]:
@@ -284,8 +284,8 @@ def _plot_coordinates(
     selected_timepoint: int | None,
 ) -> tuple[np.ndarray, str]:
     mode = str(coordinate_mode).strip().lower()
-    if mode in {"centered_median", "centered-median", "median"}:
-        return np.asarray(fallback_coordinates, dtype=np.float32), "centered median coordinates"
+    if mode in {"first_complete_frame", "first-complete-frame", "first_complete"}:
+        return np.asarray(fallback_coordinates, dtype=np.float32), "first complete frame coordinates"
     if mode in {"raw_mean", "absolute_mean", "mean"}:
         coord_arrays = _load_raw_coordinate_arrays(h5_path)
         coords = np.stack(
@@ -302,7 +302,7 @@ def _plot_coordinates(
         return coords, "raw median coordinates"
     if mode != "timepoint":
         raise ValueError(
-            "coordinate_mode must be 'centered_median', 'raw_mean', 'raw_median', "
+            "coordinate_mode must be 'first_complete_frame', 'raw_mean', 'raw_median', "
             f"or 'timepoint', got {coordinate_mode!r}"
         )
 
@@ -472,12 +472,9 @@ def _figure_title(
     reference = f", reference_ava={reference_ids}" if reference_ids else ""
     qc = result.source_metadata.get("coordinate_qc", {})
     qc_status = qc.get("status") if isinstance(qc, dict) else None
-    qc_ratio = qc.get("jitter_to_nearest_neighbor_median") if isinstance(qc, dict) else None
     qc_text = ""
     if qc_status:
         qc_text = f", coord_qc={qc_status}"
-        if isinstance(qc_ratio, (float, int)) and np.isfinite(float(qc_ratio)):
-            qc_text += f", jitter/NN={float(qc_ratio):.3f}"
     return (
         f"AVA candidate point cloud: {Path(h5_path).parent.name}"
         f"<br><sup>status={result.status}, ava_pair={ava_pair}{reference}, "

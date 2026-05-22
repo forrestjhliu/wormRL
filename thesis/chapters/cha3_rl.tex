@@ -14,7 +14,7 @@
 
 \section{奖励函数}
 
-奖励函数基于状态到目标状态$\mathbf{s}^{\mathrm{target}}$的L2距离改进量：
+奖励函数基于AVA标量读出到目标值的距离改进量：
 \begin{equation}
     d_{\mathrm{AVA}}(t)
     =
@@ -155,7 +155,7 @@ Actor损失最小化期望Q值与熵奖励之和的相反数：
 
 这种顺序更新仍然属于Actor--Critic联合优化，因为Actor和Critic在每个训练迭代中都会被更新，并且Actor的梯度依赖Critic给出的动作价值估计。其“不同步”仅体现在梯度步骤的先后顺序上，而不是算法层面的异步采样或异步参数服务器更新。Critic更新使$Q_{\theta_i}$逼近当前软Bellman目标，Actor更新则根据最新的$Q$估计提高高价值动作概率并保持适度熵。
 
-这里需要区分两组Critic参数。$\theta_i$表示在线Critic网络参数，直接通过优化器最小化$\mathcal{L}_Q(\theta_i)$；$\theta_i^-$表示目标Critic网络参数，上标``$-$''不是负号，而是表示用于构造TD目标的滞后副本。目标网络不直接对$\mathcal{L}_Q$反向传播，而是在每次在线Critic更新后按比例$\tau$向$\theta_i$缓慢靠近：
+需区分两组Critic参数。$\theta_i$表示在线Critic网络参数，直接通过优化器最小化$\mathcal{L}_Q(\theta_i)$；$\theta_i^-$表示目标Critic网络参数，上标``$-$''不是负号，而是表示用于构造TD目标的滞后副本。目标网络不直接对$\mathcal{L}_Q$反向传播，而是在每次在线Critic更新后按比例$\tau$向$\theta_i$缓慢靠近：
 \begin{equation}
     \theta_i^- \leftarrow (1-\tau)\theta_i^-+\tau\theta_i,\quad i=1,2.
 \end{equation}
@@ -236,14 +236,56 @@ Actor损失最小化期望Q值与熵奖励之和的相反数：
 作为可解释对照，系统实现了基于规则的Naive策略。该策略分为三步：
 
 \begin{enumerate}
-    \item 计算$z_{AVA},\sigma_{AVA}$；
-    \item 若AVA值低于threshold，则预备打光；
-    \item 检查当前帧是否达到duty cap，即每段时长interval的间隔内不能打光超过一定频率。若未达到，则打光
+    \item 计算AVA标准化活动$z_{\mathrm{AVA}}$；
+    \item 若AVA值低于阈值，则预备施加光刺激；
+    \item 检查当前帧是否满足占空比上限，即在给定时间窗口内刺激帧比例不能超过预设阈值。若未达到上限，则输出刺激动作。
 \end{enumerate}
 
 Naive策略支持死区和冷却时间参数，防止过于频繁的刺激。其与RL策略在第\ref{sec:offline-metrics}节描述的伪奖励框架下进行比较。
 
-理论上，我们在神经网络中输入了$z_{AVA}$，baseline policy，相当于是输入仅为1维的未训练的神经网络。强化学习agent性能一定能超过baseline，这也与我们在实验中观察到的一致。
+Naive策略只使用AVA标量和少量安全约束，因而可解释性强，但无法利用全脑PCA状态中的群体活动和短期历史信息。RL策略的潜在优势在于能够利用更丰富的状态表示；是否优于Naive基线需要由第4章的离线筛选和闭环事件分析共同检验。
+
+\section{模型性能测试指标}
+
+上述离线指标用于训练中的模型筛选。部署到闭环系统后，需用以下逐事件因果指标评估实际生物效应。
+
+\subsection{逐事件距离改进量}
+
+考虑第$i$个光刺激事件（开始帧$s_i$，结束帧$e_i$），定义事件前$W_b=3$帧和事件后$W_a=5$帧的平均距离：
+\begin{equation}
+    d_{\mathrm{before}}^{(i)}
+    =\frac{1}{W_b}\sum_{k=1}^{W_b} d(s_i-k),
+    \qquad
+    d_{\mathrm{after}}^{(i)}
+    =\frac{1}{W_a}\sum_{k=1}^{W_a} d(e_i+k).
+\end{equation}
+窗口平均减少钙成像信号的逐帧随机波动。逐事件改进量为
+\begin{equation}
+    \Delta_i = d_{\mathrm{before}}^{(i)} - d_{\mathrm{after}}^{(i)}.
+\end{equation}
+$\Delta_i>0$表示刺激后状态向目标靠近，$\Delta_i<0$表示远离。
+
+\subsection{聚合指标与有效性门槛}
+
+对RL阶段的$N_{\mathrm{RL}}$个光刺激事件：
+
+\textbf{RL逐事件平均改进量}：
+\begin{equation}
+    \bar{\Delta}_{\mathrm{RL}}
+    =\frac{1}{N_{\mathrm{RL}}}\sum_{i=1}^{N_{\mathrm{RL}}}\Delta_i.
+\end{equation}
+
+\textbf{RL有益事件比例}：
+\begin{equation}
+    R_{\mathrm{RL}}^{+}
+    =\frac{1}{N_{\mathrm{RL}}}\sum_{i=1}^{N_{\mathrm{RL}}}
+    \mathbf{1}\!\left[\Delta_i>0\right].
+\end{equation}
+
+无效基线假设：若刺激与神经状态无关，$d_{\mathrm{before}}$和$d_{\mathrm{after}}$的差异仅由噪声驱动，则$\mathbb{E}[\Delta_i]\approx 0$，$R^{+}\approx 50\%$。始终开、始终关和随机刺激策略均满足此无效基线。因此定义有效性门槛为
+\begin{equation}
+    \bar{\Delta}_{\mathrm{RL}} > 0 \quad \text{且} \quad R_{\mathrm{RL}}^{+} > 0.5.
+\end{equation}
 
 \section{离线性能指标}
 \label{sec:offline-metrics}
@@ -288,64 +330,4 @@ $L>0$说明策略倾向于在高奖励帧选择刺激。伪奖励衡量帧级选
 \end{equation}
 其中$N_{\mathrm{RL}}$为RL控制阶段总帧数。$\bar{r}_{\mathrm{avg}}$提供帧数归一化，便于比较不同长度的实验。
 
-\section{模型性能测试指标}
 
-上述离线指标用于训练中的模型筛选。部署到闭环系统后，需用以下逐事件因果指标评估实际生物效应。
-
-\subsection{逐事件距离改进量}
-
-考虑第$i$个光刺激事件（开始帧$s_i$，结束帧$e_i$），定义事件前$W_b=3$帧和事件后$W_a=5$帧的平均距离：
-\begin{equation}
-    d_{\mathrm{before}}^{(i)}
-    =\frac{1}{W_b}\sum_{k=1}^{W_b} d(s_i-k),
-    \qquad
-    d_{\mathrm{after}}^{(i)}
-    =\frac{1}{W_a}\sum_{k=1}^{W_a} d(e_i+k).
-\end{equation}
-窗口平均减少钙成像信号的逐帧随机波动。逐事件改进量为
-\begin{equation}
-    \Delta_i = d_{\mathrm{before}}^{(i)} - d_{\mathrm{after}}^{(i)}.
-\end{equation}
-$\Delta_i>0$表示刺激后状态向目标靠近，$\Delta_i<0$表示远离。
-
-\subsection{聚合指标与有效性门槛}
-
-对RL阶段的$N_{\mathrm{RL}}$个光刺激事件：
-
-\textbf{RL逐事件平均改进量}：
-\begin{equation}
-    \bar{\Delta}_{\mathrm{RL}}
-    =\frac{1}{N_{\mathrm{RL}}}\sum_{i=1}^{N_{\mathrm{RL}}}\Delta_i.
-\end{equation}
-
-\textbf{RL有益事件比例}：
-\begin{equation}
-    R_{\mathrm{RL}}^{+}
-    =\frac{1}{N_{\mathrm{RL}}}\sum_{i=1}^{N_{\mathrm{RL}}}
-    \mathbf{1}\!\left[\Delta_i>0\right].
-\end{equation}
-
-无效基线假设：若刺激与神经状态无关，$d_{\mathrm{before}}$和$d_{\mathrm{after}}$的差异仅由噪声驱动，则$\mathbb{E}[\Delta_i]\approx 0$，$R^{+}\approx 50\%$。始终开、始终关和随机刺激策略均满足此无效基线。因此定义有效性门槛为
-\begin{equation}
-    \bar{\Delta}_{\mathrm{RL}} > 0 \quad \text{且} \quad R_{\mathrm{RL}}^{+} > 0.5.
-\end{equation}
-
-\section{Fitted Q Evaluation}
-\label{sec:fqe}
-
-伪奖励（第\ref{sec:offline-metrics}节）直接利用历史奖励信号加权，不是严格的离线策略评估（Off-Policy Evaluation, OPE）。Fitted Q Evaluation（FQE）\cite{le2019batch}通过训练独立的评估Q函数，提供更严格的策略价值估计。
-
-给定离线数据集$\mathcal{D}=\{(s_i,a_i,r_i,s'_i,d_i)\}_{i=1}^{N}$和固定策略$\pi$，FQE迭代进行Bellman备份：
-\begin{equation}
-    Q_{k+1} \leftarrow \arg\min_{Q} \mathbb{E}_{(s,a,r,s')\sim\mathcal{D}}\left[\left(Q(s,a)-y_k\right)^2\right],
-\end{equation}
-\begin{equation}
-    y_k = r + \gamma \cdot \mathbb{E}_{a'\sim\pi(\cdot|s')}\left[Q_k(s',a')\right].
-\end{equation}
-
-FQE使用$\mathbb{E}_{a'\sim\pi}[Q(s',a')]$（策略期望值）构成目标，不包含SAC的熵项——因为熵是训练正则化手段，不应计入策略纯控制性能的评估。为量化估计不确定性，训练$M=3$个独立FQE估计器（不同随机种子），最终策略价值取均值：
-\begin{equation}
-    \hat{V}^{\pi} = \frac{1}{M}\sum_{m=1}^{M} V_m^{\pi},
-    \qquad
-    \sigma_V = \operatorname{std}\bigl(\{V_1^{\pi},V_2^{\pi},\ldots,V_M^{\pi}\}\bigr).
-\end{equation}

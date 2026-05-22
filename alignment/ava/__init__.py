@@ -6,7 +6,7 @@ from .config import (
     DEFAULT_PCA_OUTPUT_DIR,
     AvaIdentificationConfig,
 )
-from .coordinates import CoordinateSummary, summarize_centered_median_coordinates
+from .coordinates import CoordinateSummary, summarize_first_complete_frame_coordinates
 from .identify import (
     AvaIdentificationResult,
     AvaPairCandidate,
@@ -38,7 +38,7 @@ __all__ = [
     "identify_ava_pair",
     "load_alignment_h5_data",
     "load_ava_h5_data",
-    "summarize_centered_median_coordinates",
+    "summarize_first_complete_frame_coordinates",
     "write_ava_alignment_outputs",
     "write_ava_identification_json",
     "write_ava_point_cloud_html",
